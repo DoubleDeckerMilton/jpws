@@ -99,12 +99,25 @@ if ! command -v pwsh >/dev/null 2>&1; then
     echo "PowerShell is unavailable; skipping optional parser checks."
 fi
 
-# --info advertises the exact FFE2-limited script cap, not "~10KB".
+# --info advertises the exact FFE2-limited script cap and security notice.
 info_out="$("$JPWS" --info)"
 if echo "$info_out" | grep -q "Max script size is 9812 bytes."; then
     pass "info_script_size"
 else
     fail "info_script_size: unexpected --info text"
+fi
+if echo "$info_out" | grep -q "Security notice:" && echo "$info_out" | grep -q "plaintext executable PowerShell"; then
+    pass "info_security_notice"
+else
+    fail "info_security_notice: missing security notice in --info"
+fi
+
+# Tested executable must not be world-writable.
+bin_mode="$(stat -c '%a' "$JPWS")"
+if (( (8#$bin_mode & 8#0002) == 0 )); then
+    pass "binary_not_world_writable"
+else
+    fail "binary_not_world_writable: executable $JPWS has mode $bin_mode"
 fi
 
 # 9813 bytes passes the old 10KB file check and then dies in validateProfileSizes.
@@ -119,8 +132,9 @@ Path("too_big.ps1").write_bytes(b"A" * 9813)
 Path("just_right.ps1").write_bytes(sized_script(9812))
 for size in (8593, 8594, 8595, 8609, 8610, 8611):
     Path(f"size_{size}.ps1").write_bytes(sized_script(size))
-for size in (8594, 8610, 9809):
+for size in (8594, 8610, 9809, 9812):
     Path(f"bom_{size}.ps1").write_bytes(b"\xEF\xBB\xBF" + sized_script(size))
+Path("bom_9813.ps1").write_bytes(b"\xEF\xBB\xBF" + b"A" * 9813)
 PY
 cp "$COVER" cover.jpg
 
@@ -181,8 +195,17 @@ for size in 8594 8610; do
     run_layout_case "icc_length_alt_$size" "size_$size.ps1" alt
     run_layout_case "icc_length_bom_$size" "bom_$size.ps1"
 done
-# The file-size cap includes the three-byte BOM; the embedded payload does not.
-run_layout_case exact_script_cap_bom bom_9809.ps1
+# The 9812-byte cap applies to the embedded payload after stripping an optional
+# 3-byte UTF-8 BOM: 9812 + BOM (9815 bytes on disk) fits, 9813 + BOM is rejected.
+run_layout_case exact_script_cap_bom_9809 bom_9809.ps1
+run_layout_case exact_script_cap_bom_9812 bom_9812.ps1
+if bom_big_err="$("$JPWS" cover.jpg bom_9813.ps1 2>&1)"; then
+    fail "oversized_bom_script: jpws accepted a 9813-byte payload with UTF-8 BOM"
+elif echo "$bom_big_err" | grep -q "PowerShell script exceeds maximum size limit"; then
+    pass "oversized_bom_script"
+else
+    fail "oversized_bom_script: wrong error: $bom_big_err"
+fi
 
 # Opening a FIFO must not block before the regular-file check.
 mkfifo script_fifo.ps1
@@ -198,6 +221,107 @@ elif echo "$fifo_out" | grep -q "is not a regular file"; then
     pass "fifo_input"
 else
     fail "fifo_input: wrong error: $fifo_out"
+fi
+
+# Leading PowerShell constructs that become syntactically invalid after the
+# polyglot header ("using namespace/module/assembly" and script-level attributes
+# before param()) must be rejected with an actionable diagnostic.
+printf 'using namespace System.IO\nWrite-Output "hi"\n' > using_namespace.ps1
+printf 'using module Microsoft.PowerShell.Utility\nWrite-Output "hi"\n' > using_module.ps1
+printf 'using assembly System.Drawing\nWrite-Output "hi"\n' > using_assembly.ps1
+printf '[CmdletBinding()]\nparam($x)\nWrite-Output $x\n' > leading_attr.ps1
+
+for case_name in using_namespace using_module using_assembly; do
+    if err="$("$JPWS" cover.jpg "$case_name.ps1" 2>&1)"; then
+        fail "$case_name: jpws accepted leading using statement"
+    elif echo "$err" | grep -q "UsingMustBeAtStartOfScript"; then
+        pass "$case_name"
+    else
+        fail "$case_name: wrong error: $err"
+    fi
+done
+
+if err="$("$JPWS" cover.jpg leading_attr.ps1 2>&1)"; then
+    fail "leading_script_attribute: jpws accepted leading script attribute"
+elif echo "$err" | grep -q "script-level attribute"; then
+    pass "leading_script_attribute"
+else
+    fail "leading_script_attribute: wrong error: $err"
+fi
+
+# Harmless execution regression test (exercises stdout, stderr, and exit status
+# independently when pwsh is available).
+printf "Write-Output 'jpws-exec-regression-ok'\n" > exec_harmless.ps1
+if ! "$JPWS" cover.jpg exec_harmless.ps1 >exec_harmless.log 2>&1; then
+    fail "exec_harmless: jpws exited unsuccessfully"
+elif check_generated_output exec_harmless.log exec_harmless.ps1 default; then
+    exec_poly="$(jpws_extract_output_image exec_harmless.log)"
+    if jpws_assert_powershell_executes "$exec_poly" "jpws-exec-regression-ok"; then
+        pass "exec_harmless"
+    else
+        fail "exec_harmless: pwsh execution check failed"
+    fi
+else
+    fail "exec_harmless: invalid polyglot output"
+fi
+
+# JPWS_STATS=1 emits structured pipeline diagnostics to stderr without
+# affecting stdout or the generated output.
+if ! JPWS_STATS=1 "$JPWS" cover.jpg exec_harmless.ps1 >stats.out 2>stats.err; then
+    fail "jpws_stats: jpws exited unsuccessfully"
+elif grep -q "^jpws-stats: status=ok transforms=.* encodes=.* resizes=.* inspections=.* first_fallback=.* dims=.* bytes=.* warnings=" stats.err \
+     && ! grep -q "jpws-stats:" stats.out; then
+    pass "jpws_stats"
+else
+    fail "jpws_stats: unexpected stats output"
+    cat stats.err >&2
+fi
+
+# Malformed UTF-8 scripts must be rejected.
+printf 'Write-Host "\xff\xfe"\n' > bad_utf8.ps1
+if err="$("$JPWS" cover.jpg bad_utf8.ps1 2>&1)"; then
+    fail "malformed_utf8_script: jpws accepted invalid UTF-8 script"
+elif echo "$err" | grep -q "not valid UTF-8"; then
+    pass "malformed_utf8_script"
+else
+    fail "malformed_utf8_script: wrong error: $err"
+fi
+
+# Diagnostic paths with control/escape characters in argv[0] or filenames must
+# never leak raw terminal escape bytes to stderr.
+esc_argv0=$'jp\x1b[31mws'
+set +e
+argv0_err="$(exec -a "$esc_argv0" "$JPWS" 2>&1)"
+argv0_rc=$?
+set -e
+if [[ "$argv0_rc" -ne 0 ]] && ! printf '%s' "$argv0_err" | LC_ALL=C grep -q $'\033'; then
+    pass "sanitized_argv0_diagnostic"
+else
+    fail "sanitized_argv0_diagnostic: raw escape leaked or unexpected exit $argv0_rc"
+fi
+
+esc_path=$'missing\x1b[31m.ps1'
+set +e
+path_err="$("$JPWS" cover.jpg "$esc_path" 2>&1)"
+path_rc=$?
+set -e
+if [[ "$path_rc" -ne 0 ]] && ! printf '%s' "$path_err" | LC_ALL=C grep -q $'\033'; then
+    pass "sanitized_path_diagnostic"
+else
+    fail "sanitized_path_diagnostic: raw escape leaked or unexpected exit $path_rc"
+fi
+
+# Tight JPWS_MAX_PIXEL_WORK budget must reject without saving output.
+mkdir -p budget_dir
+set +e
+budget_err="$(cd budget_dir && JPWS_MAX_PIXEL_WORK=1 "$JPWS" "$WORKDIR/cover.jpg" "$WORKDIR/exec_harmless.ps1" 2>&1)"
+budget_rc=$?
+set -e
+if [[ "$budget_rc" -ne 0 ]] && echo "$budget_err" | grep -q "budget exhausted" \
+   && [[ -z "$(ls -A budget_dir)" ]]; then
+    pass "budget_exhausted_cli"
+else
+    fail "budget_exhausted_cli: rc=$budget_rc err=$budget_err"
 fi
 
 echo

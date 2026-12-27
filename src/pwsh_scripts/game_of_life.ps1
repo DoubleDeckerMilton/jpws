@@ -1,379 +1,216 @@
-# Conway's Game of Life.
-# Usage: game_of_life.ps1 [width] [height] [steps] [-Sound]
-# Anything not given (or not valid) on the command line is prompted for.
-# -Sound plays each generation's births as notes (needs aplay, paplay or
-# play on Linux/macOS; Windows gets a single console beep per generation).
-# Settings come from $args rather than a param() block so the script still
-# works when it is not the first statement in the file (jpws polyglot images).
-
-function New-TerminationGuard {
-    # PowerShell does not unwind finally on SIGTERM. The callback only sets a flag.
-    # Keep this helper embedded: generated jpws images have no companion files.
-    if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) { return }
-    if ($PSVersionTable.PSVersion -lt [version]'7.2') { throw 'Linux/macOS requires PowerShell 7.2 or newer.' }
-    if (-not ('Jpws.Termination' -as [type])) {
-        Add-Type -ErrorAction Stop -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-namespace Jpws {
-    public sealed class Termination : IDisposable {
-        public volatile bool Requested;
-        private readonly PosixSignalRegistration registration;
-        public Termination() {
-            registration = PosixSignalRegistration.Create(PosixSignal.SIGTERM,
-                context => { context.Cancel = true; Requested = true; });
-        }
-        public void Dispose() { registration.Dispose(); }
-    }
-}
-'@
-    }
-    return [Jpws.Termination]::new()
-}
-
-function Start-AudioProcess {
-    param([string]$Path, [string]$Options)
-    $info = [Diagnostics.ProcessStartInfo]::new($Path, $Options)
-    $info.UseShellExecute = $false
-    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::Start($info)
-    try {
-        # Drain bytes rather than lines: even newline-free output uses bounded memory.
-        $null = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
-        $null = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-        return $process
-    } catch {
-        try { if (-not $process.HasExited) { $process.Kill() } } finally { $process.Dispose() }
-        throw
-    }
-}
-
-function Stop-AudioProcess {
-    param($Process, [switch]$Drain)
-    if ($null -eq $Process) { return }
-    try {
-        if ($Drain -and -not $Process.HasExited) {
-            try { $Process.StandardInput.Close(); $null = $Process.WaitForExit(1500) }
-            catch [IO.IOException] { } # A player may close stdin before exiting.
-        }
-    } finally {
-        try {
-            if (-not $Process.HasExited) { $Process.Kill(); $null = $Process.WaitForExit(1000) }
-        } finally { $Process.Dispose() }
-    }
-}
-
-function Read-BoardValue {
-	# $Given is an optional command-line value; fall back to prompting.
-	$Prompt, $Default, $Min, $Max, $Given = $args
-	$Default = [Math]::Max($Min, [Math]::Min($Default, $Max))
-	$value = 0
-	if ($null -ne $Given) {
-		if ([int]::TryParse([string]$Given, [ref]$value) -and $value -ge $Min -and $value -le $Max) {
-			return $value
-		}
-		Write-Host "Ignoring '$Given': $Prompt must be a whole number from $Min to $Max."
-	}
-	if ([Console]::IsInputRedirected) { throw "Supply a valid $Prompt when input is redirected." }
-	while ($true) {
-		$text = Read-Host "Enter the $Prompt ($Min-$Max, default $Default)"
-		if ([string]::IsNullOrWhiteSpace($text)) {
-			return $Default
-		}
-		if ([int]::TryParse($text, [ref]$value) -and $value -ge $Min -and $value -le $Max) {
-			return $value
-		}
-		Write-Host "Please enter a whole number from $Min to $Max."
-	}
-}
-
-function Step-Board {
-	# Computes the next generation of $Cur into $Next. Both are flat int arrays
-	# with a one-cell dead border, so no bounds checks are needed.
-	# $Age counts how many generations each live cell has survived.
-	$Cur, $Next, $Age, $Width, $Height = $args
-	$stride = $Width + 2
-	for ($r = 1; $r -le $Height; $r++) {
-		$i = $r * $stride + 1
-		$up = $i - $stride
-		$down = $i + $stride
-		for ($c = 0; $c -lt $Width; $c++) {
-			$n = $Cur[$up - 1] + $Cur[$up] + $Cur[$up + 1] +
-				 $Cur[$i - 1] + $Cur[$i + 1] +
-				 $Cur[$down - 1] + $Cur[$down] + $Cur[$down + 1]
-			$cell = [int]($n -eq 3 -or ($n -eq 2 -and $Cur[$i] -eq 1))
-			$Next[$i] = $cell
-			if ($cell -eq 1) {
-				$Age[$i]++
-			}
-			else {
-				$Age[$i] = 0
-			}
-			$i++
-			$up++
-			$down++
-		}
-	}
-}
-
-function Get-BoardKey {
-	# A short fingerprint of the board, used to spot repeating patterns.
-	[Buffer]::BlockCopy($args[0], 0, $hashBytes, 0, $hashBytes.Length)
-	[Convert]::ToBase64String($sha.ComputeHash($hashBytes))
-}
-
-function Show-Board {
-	# Builds the whole frame as one string and writes it in a single call.
-	# With $Animate set, cells are coloured by age: newborn bright green,
-	# then green, cyan and bright red as they get older; dead cells are light grey.
-	$Board, $Age, $Width, $Height, $Generation, $Steps, $Animate = $args
-	$stride = $Width + 2
-	$alive = 0
-	$esc = [char]27
-	$current = 0
-	[void]$frame.Clear()
-	$viewWidth, $viewHeight = $Width, $Height
-	$statusWidth = [Math]::Max($Width, 40)
-	if ($Animate) {
-		$statusWidth = [Math]::Max(0, [Console]::WindowWidth - 1)
-		$viewWidth = [Math]::Min($Width, $statusWidth)
-		$viewHeight = [Math]::Min($Height, [Math]::Max(0, [Console]::WindowHeight - 2))
-		if ($statusWidth -eq 0 -or [Console]::WindowHeight -lt 2) { return }
-		[void]$frame.Append("$esc[H")
-	}
-	for ($r = 1; $r -le $Height; $r++) {
-		$i = $r * $stride + 1
-		for ($c = 0; $c -lt $Width; $c++) {
-			if ($r -gt $viewHeight -or $c -ge $viewWidth) { $alive += $Board[$i]; $i++; continue }
-			$cellAge = $Age[$i]
-			if ($Board[$i] -eq 1) {
-				$glyph = '#'
-				$alive++
-				if ($cellAge -le 1) { $colour = 92 }
-				elseif ($cellAge -le 4) { $colour = 32 }
-				elseif ($cellAge -le 9) { $colour = 36 }
-				else { $colour = 91 }
-			}
-			else {
-				$glyph = '.'
-				$colour = 37
-			}
-			# Only emit an escape sequence when the colour actually changes.
-			if ($Animate -and $colour -ne $current) {
-				[void]$frame.Append("$esc[${colour}m")
-				$current = $colour
-			}
-			[void]$frame.Append($glyph)
-			$i++
-		}
-		if ($r -le $viewHeight) { [void]$frame.AppendLine() }
-	}
-	if ($Animate) {
-		[void]$frame.Append("$esc[0m")
-	}
-	$status = "Generation $Generation/$Steps  Alive: $alive"
-	if ($viewWidth -lt $Width -or $viewHeight -lt $Height) { $status += ' (clipped)' }
-	[void]$frame.AppendLine($status.Substring(0, [Math]::Min($status.Length, $statusWidth)).PadRight($statusWidth))
-	if ($Animate) { [void]$frame.Append("$esc[J") }
-	[Console]::Out.Write($frame.ToString())
-}
-
-function Start-Player {
-	# Starts a player that reads raw 16-bit mono PCM from stdin.
-	# Returns nothing if no supported player is installed.
-	$rate = $args[0]
-	$players = [ordered]@{
-		aplay  = "-q -t raw -f S16_LE -c 1 -r $rate -B 100000 -"
-		paplay = "--raw --format=s16le --channels=1 --rate=$rate --latency-msec=100"
-		play   = "-q -t raw -e signed -L -b 16 -c 1 -r $rate -"
-	}
-	foreach ($name in $players.Keys) {
-		$command = Get-Command $name -CommandType Application -ErrorAction Ignore | Select-Object -First 1
-		if ($command) { return Start-AudioProcess $command.Source $players[$name] }
-	}
-}
-
-function Write-Notes {
-	# Plays this generation's births. Each row maps to a note (top row is the
-	# highest) and the four notes with the most births sound together.
-	# Windows only beeps the strongest one.
-	$Age, $Width, $Height = $args
-	$count = $freqs.Length
-	[Array]::Clear($weights, 0, $weights.Length)
-	for ($r = 1; $r -le $Height; $r++) {
-		$i = $r * ($Width + 2) + 1
-		$note = [int][Math]::Floor(($Height - $r) * $count / $Height)
-		for ($c = 0; $c -lt $Width; $c++) {
-			if ($Age[$i] -eq 1) {
-				$weights[$note]++
-			}
-			$i++
-		}
-	}
-	if (-not $onWindows) { [Array]::Clear($mix, 0, $mix.Length) }
-	for ($voice = 0; $voice -lt 4; $voice++) {
-		$best = 0
-		for ($n = 1; $n -lt $count; $n++) {
-			if ($weights[$n] -gt $weights[$best]) {
-				$best = $n
-			}
-		}
-		if ($weights[$best] -eq 0) {
-			break
-		}
-		$weights[$best] = 0
-		if ($onWindows) {
-			[Console]::Beep([int]$freqs[$best], 120)
-			return
-		}
-		$table = $tables[$best]
-		for ($j = 0; $j -lt $frameSamples; $j++) {
-			$mix[$j] += $table[$j]
-		}
-	}
-	if ($onWindows) {
-		return
-	}
-	[Buffer]::BlockCopy($mix, 0, $audioBytes, 0, $audioBytes.Length)
+# Conway's Game of Life: [width] [height] [steps] [-Sound]
+function Fail { $args | % { [Console]::Error.WriteLine($_) }; exit 1 }
+function Stop-Audio($p, $drain) {
+	if (!$p) { return }
 	try {
-		$stream = $player.StandardInput.BaseStream
-		$write = $stream.WriteAsync($audioBytes, 0, $audioBytes.Length)
-		if (-not $write.Wait($frameMs)) { throw 'Audio player stopped consuming PCM.' }
-	}
-	catch {
-		# Never queue more audio or reuse the buffer while a write is pending.
-		$script:Sound = $false
-		$script:notice = 'Audio stopped because the player failed or stalled.'
-		try { Stop-AudioProcess $player } finally { $script:player = $null }
+		if ($drain -and !$p.HasExited) { try { $p.StandardInput.Close(); $null = $p.WaitForExit(1500) } catch [IO.IOException] {} }
+	} finally {
+		try { if (!$p.HasExited) { $p.Kill(); $null = $p.WaitForExit(1000) } } finally { $p.Dispose() }
 	}
 }
-
-$Sound = $args -contains '-Sound'
-$values = @($args | Where-Object { $_ -ne '-Sound' })
-
-# Keep simulation dimensions stable; Show-Board clips to the current viewport.
-$maxWidth = 200
-$maxHeight = 60
-$animate = -not [Console]::IsOutputRedirected -and $Host.UI.SupportsVirtualTerminal
-$Width = Read-BoardValue 'board width' 20 1 $maxWidth $values[0]
-$Height = Read-BoardValue 'board height' 10 1 $maxHeight $values[1]
-$Steps = Read-BoardValue 'number of steps' 50 1 100000 $values[2]
-# Only ask about sound when the user is already being prompted.
-if (-not $Sound -and $values.Count -lt 3 -and -not [Console]::IsInputRedirected) {
-	$Sound = (Read-Host 'Enable sound? (Y/N, default N)') -match '^\s*y'
-}
-
-$stride = $Width + 2
-$board = [int[]]::new($stride * ($Height + 2))
-$scratch = [int[]]::new($board.Length)
-$age = [int[]]::new($board.Length)
-$rng = [System.Random]::new()
-for ($r = 1; $r -le $Height; $r++) {
-	$i = $r * $stride + 1
-	for ($c = 0; $c -lt $Width; $c++) {
-		if ($rng.NextDouble() -lt 0.2) {
-			$board[$i] = 1
-			$age[$i] = 1
+function Read-Val($prompt, $def, $max, $given) {
+	$v = 0
+	for ($first = $null -ne $given; ; $first = $false) {
+		if ($first) { $t = [string]$given } else {
+			if ([Console]::IsInputRedirected) { Fail "Supply a valid $prompt when input is redirected." }
+			$t = Read-Host "Enter the $prompt (1-$max, default $def)"
+			if ("$t" -notmatch '\S') { return $def }
 		}
-		$i++
+		if ([int]::TryParse($t, [ref]$v) -and $v -ge 1 -and $v -le $max) { return $v }
+		Write-Host "$(if ($first) { "Ignoring '$given': $prompt must be" } else { 'Please enter' }) a whole number from 1 to $max."
 	}
 }
-
-$frameMs = 200
-$notice = ''
-$player = $null
-$guard = $null
-$sha = $null
-$cursorWasVisible = $null
-$frame = [Text.StringBuilder]::new(($Width + 2) * ($Height + 1) * 8 + 80)
-$hashBytes = [byte[]]::new($board.Length * 4)
-try {
-	$guard = New-TerminationGuard
-	if ($Sound) {
-		$onWindows = $env:OS -eq 'Windows_NT'
-		# A minor pentatonic over two octaves, low to high.
-		$freqs = foreach ($semitone in 0, 3, 5, 7, 10, 12, 15, 17, 19, 22, 24) {
-			220 * [Math]::Pow(2, $semitone / 12)
-		}
-		$weights = [int[]]::new($freqs.Length)
-		if (-not $onWindows) {
-			$rate = 11025
-			$frameSamples = [int]($rate * $frameMs / 1000)
-			$mix = [int16[]]::new($frameSamples)
-			$audioBytes = [byte[]]::new($frameSamples * 2)
-			$player = Start-Player $rate
-			if ($null -eq $player) {
-				$Sound = $false
-				$notice = 'No audio player found (aplay, paplay or play), so there was no sound.'
+function Get-Key {
+	[Buffer]::BlockCopy($board, 0, $hbuf, 0, $hbuf.Length)
+	[Convert]::ToBase64String($sha.ComputeHash($hbuf))
+}
+function Show-Board($gen) {
+	$a = $age; $f = $frame.Clear(); $p = $pal; $an = $animate; $w = $Width; $h = $Height; $s = $stride
+	$alive = 0; $cur = ''
+	$vw, $vh, $sw = $w, $h, [Math]::Max($w, 40)
+	if ($an) {
+		$sw = [Math]::Max(0, [Console]::WindowWidth - 1); $wh = [Console]::WindowHeight - 2
+		if ($sw -eq 0 -or $wh -lt 0) { return }
+		$vw = [Math]::Min($w, $sw); $vh = [Math]::Min($h, $wh)
+		[void]$f.Append("$esc[H")
+	}
+	for ($r = 1; $r -le $h; $r++) {
+		$i = $r * $s + 1
+		for ($c = 0; $c -lt $w; $c++) {
+			$ag = $a[$i++]
+			if ($ag) { $alive++ }
+			if ($r -gt $vh -or $c -ge $vw) { continue }
+			if ($an) {
+				$k = $ag; if ($k -gt 10) { $k = 10 }
+				$col = $p[$k]
+				if ($col -ne $cur) { [void]$f.Append($col); $cur = $col }
 			}
-			else {
-				# One frame-long, bell-like tone per note, fading to silence
-				# so consecutive frames join without clicks.
-				$tables = foreach ($freq in $freqs) {
-					$table = [int16[]]::new($frameSamples)
-					for ($j = 0; $j -lt $frameSamples; $j++) {
-						$time = $j / $rate
-						$envelope = [Math]::Min(1, $time / 0.01) * [Math]::Exp(-12 * $time) *
-									[Math]::Min(1, ($frameSamples - $j) / ($rate * 0.02))
-						$angle = 2 * [Math]::PI * $freq * $time
-						$table[$j] = 5000 * $envelope * ([Math]::Sin($angle) + 0.3 * [Math]::Sin(2 * $angle))
+			if ($ag) { [void]$f.Append('#') } else { [void]$f.Append('.') }
+		}
+		if ($r -le $vh) { if ($an) { [void]$f.Append("$esc[K") }; [void]$f.AppendLine() }
+	}
+	if ($an) { [void]$f.Append("$esc[0m") }
+	$st = "Generation $gen/$Steps  Alive: $alive"
+	if ($vw -lt $w -or $vh -lt $h) { $st += ' (clipped)' }
+	[void]$f.Append($st.Substring(0, [Math]::Min($st.Length, $sw)).PadRight($sw))
+	if ($an) { [void]$f.Append("$esc[J") }
+	[Console]::Out.Write($f.AppendLine().ToString())
+}
+$Sound = $prev = $null
+$values = @()
+foreach ($arg in $args) {
+	if ($arg -is [bool] -and $prev -match '^-Sound:?$') { $Sound = $arg }
+	elseif ($arg -match '^-Sound:?$') { $Sound = $true }
+	else { $values += $arg }
+	$prev = $arg
+}
+$bad = @($values -match '^-(?:\D|$)')
+if ($bad -or $values.Count -gt 3) {
+	$n = if ($PSCommandPath) { Split-Path -Leaf $PSCommandPath } else { 'game_of_life.ps1' }
+	$u = "Usage: $n [width] [height] [steps] [-Sound]"
+	if ($values.Count -eq 1 -and $bad -match '^(-h|--help|-\?)$') { Write-Host $u; exit 0 }
+	Fail $(if ($bad) { "Unknown option: $($bad -join ', ')" } else { 'Too many arguments.' }) $u
+}
+$given = $values + @($null, $null, $null)
+$animate = ![Console]::IsOutputRedirected -and $Host.UI.SupportsVirtualTerminal
+$Width = Read-Val 'board width' 20 200 $given[0]
+$Height = Read-Val 'board height' 10 60 $given[1]
+$Steps = Read-Val 'number of steps' 50 100000 $given[2]
+if ($null -eq $Sound -and $values.Count -lt 3 -and ![Console]::IsInputRedirected) { $Sound = (Read-Host 'Enable sound? (Y/N, default N)') -match '^\s*y' }
+$stride = $Width + 2; $len = $stride * ($Height + 2)
+$board = [int[]]::new($len); $scratch = [int[]]::new($len); $age = [int[]]::new($len)
+$rng = [Random]::new()
+for ($r = 1; $r -le $Height; $r++) {
+	$i = $r * $stride + 1; $end = $i + $Width
+	for (; $i -lt $end; $i++) { if ($rng.NextDouble() -lt 0.2) { $board[$i] = $age[$i] = 1 } }
+}
+$esc = [char]27
+$pal = foreach ($c in 37, 92, 32, 32, 32, 36, 36, 36, 36, 36, 91) { "$esc[${c}m" }
+$onWindows = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
+$frameMs = 200; $notice = @()
+$player = $guard = $sha = $null
+$hid = $closed = $false
+$frame = [Text.StringBuilder]::new($stride * ($Height + 1) * 8 + 80)
+$hbuf = [byte[]]::new($len * 4)
+try {
+	if (!$onWindows) {
+		if ($PSVersionTable.PSVersion -lt [version]'7.2') { Fail 'Linux/macOS requires PowerShell 7.2 or newer.' }
+		if (!('Jpws.LifeGuard' -as [type])) {
+			Add-Type -EA Stop 'using System;using System.Runtime.InteropServices;namespace Jpws{public sealed class LifeGuard:IDisposable{public volatile bool Requested;readonly PosixSignalRegistration r;public LifeGuard(){r=PosixSignalRegistration.Create(PosixSignal.SIGTERM,c=>{c.Cancel=true;Requested=true;});}public void Dispose()=>r.Dispose();[StructLayout(LayoutKind.Sequential)]struct P{public int f;public short ev,rv;}[DllImport("libc")]static extern int poll(ref P p,UIntPtr n,int t);public bool OutputClosed(){var s=new P{f=1};return poll(ref s,(UIntPtr)1,0)>0&&(s.rv&24)!=0;}}}'
+		}
+		$guard = [Jpws.LifeGuard]::new()
+	}
+	if ($Sound) {
+		$freqs = foreach ($s in 0, 3, 5, 7, 10, 12, 15, 17, 19, 22, 24) { 220 * [Math]::Pow(2, $s / 12) }
+		$weights = [int[]]::new(11)
+		$num, $den = 11, $Height
+		if ($Height -lt 11) { $num, $den = 10, [Math]::Max(1, $Height - 1) }
+		if (!$onWindows) {
+			$rate = 11025; $samples = [int]($rate * $frameMs / 1000)
+			$mix = [int16[]]::new($samples); $pcm = [byte[]]::new($samples * 2)
+			$players = [ordered]@{
+				aplay = "-q -t raw -f S16_LE -c 1 -r $rate -B 100000 -"
+				paplay = "--raw --format=s16le --channels=1 --rate=$rate --latency-msec=100"
+				play = "-q -t raw -e signed -L -b 16 -c 1 -r $rate -"
+			}
+			foreach ($k in $players.Keys) {
+				$cmd = gcm $k -Type Application -TotalCount 1 -EA Ignore
+				if (!$cmd) { continue }
+				try {
+					$si = [Diagnostics.ProcessStartInfo]::new($cmd.Source, $players[$k])
+					$si.UseShellExecute = $false
+					$si.RedirectStandardInput = $si.RedirectStandardOutput = $si.RedirectStandardError = $true
+					$p = [Diagnostics.Process]::Start($si)
+					try {
+						foreach ($s in $p.StandardOutput, $p.StandardError) { $null = $s.BaseStream.CopyToAsync([IO.Stream]::Null) }
+						if (!$p.WaitForExit(300)) { $player = $p; break }
+					} finally {
+						if (!$player) { try { if (!$p.HasExited) { $p.Kill() } } finally { $p.Dispose() } }
 					}
-					, $table
+				} catch {}
+			}
+			if (!$player) {
+				$Sound = $false; $notice += 'No working audio player found (aplay, paplay or play), so there was no sound.'
+			} else {
+				$tables = foreach ($freq in $freqs) {
+					$tbl = [int16[]]::new($samples)
+					for ($j = 0; $j -lt $samples; $j++) {
+						$t = $j / $rate
+						$ev = [Math]::Min(1, $t / 0.01) * [Math]::Exp(-12 * $t) * [Math]::Min(1, ($samples - $j) / ($rate * 0.02))
+						$ang = 2 * [Math]::PI * $freq * $t
+						$tbl[$j] = 5000 * $ev * ([Math]::Sin($ang) + 0.3 * [Math]::Sin(2 * $ang))
+					}
+					, $tbl
 				}
 			}
 		}
 	}
-
-	if ($animate) {
-		# Some platforms cannot report cursor visibility; leave it untouched there.
-		try { $cursorWasVisible = [Console]::CursorVisible } catch [PlatformNotSupportedException] { }
-		if ($null -ne $cursorWasVisible) { [Console]::CursorVisible = $false }
-		[Console]::Clear()
-	}
-	Show-Board $board $age $Width $Height 0 $Steps $animate
-	$clock = [System.Diagnostics.Stopwatch]::StartNew()
-	$sha = [System.Security.Cryptography.SHA256]::Create()
-	$seen = @{ (Get-BoardKey $board) = 0 }
-	for ($generation = 1; $generation -le $Steps; $generation++) {
-		# Pace against a clock so frames (and the audio) do not drift.
-		$wait = $generation * $frameMs - $clock.ElapsedMilliseconds
-		if ($wait -gt 0) {
-			Start-Sleep -Milliseconds $wait
+	if ($animate) { $hid = $true; [Console]::Write("$esc[?25l$esc[H$esc[2J") }
+	Show-Board 0
+	$clock = [Diagnostics.Stopwatch]::StartNew(); $due = 0
+	$sha = [Security.Cryptography.SHA256]::Create(); $seen = @{ (Get-Key) = 0 }
+	for ($gen = 1; $gen -le $Steps; $gen++) {
+		if ($animate -or $Sound) {
+			$due += $frameMs; $wait = $due - $clock.ElapsedMilliseconds
+			if ($wait -gt 0) { Start-Sleep -m $wait }
+			elseif ($wait -lt -$frameMs) { $due -= $wait }
 		}
-		if ($null -ne $guard -and $guard.Requested) { break }
-		Step-Board $board $scratch $age $Width $Height
+		if ($guard) { if ($guard.Requested) { break }; $closed = $guard.OutputClosed(); if ($closed) { break } }
+		for ($r = 1; $r -le $Height; $r++) {
+			$i = $r * $stride + 1; $u = $i - $stride; $d = $i + $stride; $end = $i + $Width
+			for (; $i -lt $end; $i++) {
+				$n = $board[$u - 1] + $board[$u] + $board[$u + 1] + $board[$i - 1] + $board[$i + 1] + $board[$d - 1] + $board[$d] + $board[$d + 1]
+				$v = [int](($n -bor $board[$i]) -eq 3)
+				$scratch[$i] = $v
+				$age[$i] = ($age[$i] + 1) * $v
+				$u++; $d++
+			}
+		}
 		$board, $scratch = $scratch, $board
-		# Stop once the board returns to a state it has been in before.
-		$key = Get-BoardKey $board
-		if ($seen.ContainsKey($key)) {
-			$period = $generation - $seen[$key]
-			if ($period -eq 1) {
-				$notice = "Board stopped changing after generation $($generation - 1)."
-			}
-			else {
-				$notice = "Board is repeating every $period generations (since generation $($seen[$key])). Stopping."
-			}
-			break
-		}
-		$seen[$key] = $generation
-		Show-Board $board $age $Width $Height $generation $Steps $animate
+		$key = Get-Key
+		$period = if ($seen.ContainsKey($key)) { $gen - $seen[$key] } else { 0 }
+		if ($period -eq 1) { $notice += "Board stopped changing after generation $($gen - 1)."; break }
+		Show-Board $gen
 		if ($Sound) {
-			Write-Notes $age $Width $Height
+			[Array]::Clear($weights, 0, 11)
+			for ($r = 1; $r -le $Height; $r++) {
+				$i = $r * $stride + 1; $end = $i + $Width
+				$note = [int][Math]::Floor(($Height - $r) * $num / $den)
+				for (; $i -lt $end; $i++) { if ($age[$i] -eq 1) { $weights[$note]++ } }
+			}
+			if (!$onWindows) { [Array]::Clear($mix, 0, $samples) }
+			for ($v = 0; $v -lt 4; $v++) {
+				$best = 0
+				for ($n = 1; $n -lt 11; $n++) { if ($weights[$n] -gt $weights[$best]) { $best = $n } }
+				if (!$weights[$best]) { break }
+				$weights[$best] = 0
+				if ($onWindows) { [Console]::Beep([int]$freqs[$best], 120); break }
+				$tbl = $tables[$best]
+				for ($j = 0; $j -lt $samples; $j++) { $mix[$j] += $tbl[$j] }
+			}
+			if (!$onWindows) {
+				[Buffer]::BlockCopy($mix, 0, $pcm, 0, $pcm.Length)
+				try {
+					if (!$player.StandardInput.BaseStream.WriteAsync($pcm, 0, $pcm.Length).Wait(1000)) { throw }
+				} catch {
+					$Sound = $false; $notice += 'Audio stopped because the player failed or stalled.'
+					try { Stop-Audio $player } finally { $player = $null }
+				}
+			}
+		}
+		if ($period -gt 1) { $notice += "Board is repeating every $period generations (since generation $($seen[$key])). Stopping."; break }
+		$seen[$key] = $gen
+	}
+} finally {
+	try { Stop-Audio $player 1 } finally {
+		try { if ($hid) { [Console]::Write("$esc[?25h") } } finally {
+			if ($sha) { $sha.Dispose() }; if ($guard) { $guard.Dispose() }
 		}
 	}
 }
-finally {
-    try { Stop-AudioProcess $player -Drain } finally {
-        try { if ($null -ne $cursorWasVisible) { [Console]::CursorVisible = $cursorWasVisible } } finally {
-            if ($null -ne $sha) { $sha.Dispose() }
-            if ($null -ne $guard) { $guard.Dispose() }
-        }
-    }
-}
-if ($null -ne $guard -and $guard.Requested) { exit 143 }
-if ($notice) {
-    if ($animate) {
-        $limit = [Math]::Max(0, [Console]::WindowWidth - 1)
-        [Console]::WriteLine($notice.Substring(0, [Math]::Min($notice.Length, $limit)))
-    } else { Write-Host $notice }
+if ($guard -and $guard.Requested) { exit 143 }
+if ($closed) { exit 141 }
+foreach ($line in $notice) {
+	if ($animate) { $l = [Math]::Max(0, [Console]::WindowWidth - 1); $line = $line.Substring(0, [Math]::Min($line.Length, $l)) }
+	Write-Host $line
 }

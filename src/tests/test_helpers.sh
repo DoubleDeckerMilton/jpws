@@ -45,6 +45,7 @@ jpws_build_test_binary() {
         "$JPWS_ROOT_DIR/jpeg_warning_check.cpp" \
         "$JPWS_ROOT_DIR/jpws.cpp" \
         -lturbojpeg -ljpeg -o "$output"
+    chmod 0755 "$output"
 }
 
 jpws_extract_output_image() {
@@ -246,6 +247,90 @@ jpws_assert_powershell_parses() {
             exit 1
         }
     '
+}
+
+# Execute a harmless generated polyglot under pwsh and check stdout, stderr,
+# error count, and exit status independently. Because bytes 0..15 must remain a
+# valid JPEG SOI + JFIF header before "<#" at offset 16, PowerShell emits one
+# documented non-terminating CommandNotFoundException before "cls;" and the
+# embedded script run. Any additional or different error fails the check.
+jpws_assert_powershell_executes() {
+    local poly="$1"
+    local expected_stdout="$2"
+
+    if ! command -v pwsh >/dev/null 2>&1; then
+        return 0
+    fi
+
+    local out_file err_file rc
+    out_file="$(mktemp)"
+    err_file="$(mktemp)"
+    set +e
+    TERM=dumb NO_COLOR=1 JPWS_POLY="$poly" JPWS_EXPECTED="$expected_stdout" \
+    pwsh -NoLogo -NoProfile -NonInteractive -Command '
+        $Error.Clear()
+        $fullPath = (Resolve-Path -LiteralPath $env:JPWS_POLY).Path
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            $fullPath, [ref]$tokens, [ref]$parseErrors)
+        if ($parseErrors.Count -ne 0) {
+            foreach ($pe in $parseErrors) { [Console]::Error.WriteLine($pe.ToString()) }
+            exit 1
+        }
+        $captured = & ($ast.GetScriptBlock()) 2>&1
+        $nonErrors = @($captured | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+        $errors = @($captured | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+        if ($errors.Count -ne 1) {
+            [Console]::Error.WriteLine("Expected exactly 1 leading-header error, got $($errors.Count)")
+            foreach ($e in $errors) { [Console]::Error.WriteLine($e.ToString()) }
+            exit 1
+        }
+        if ($errors[0].FullyQualifiedErrorId -ne "CommandNotFoundException") {
+            [Console]::Error.WriteLine("Unexpected error id: $($errors[0].FullyQualifiedErrorId)")
+            exit 1
+        }
+        $joined = ($nonErrors | ForEach-Object { $_.ToString() }) -join "`n"
+        if ($joined -ne $env:JPWS_EXPECTED) {
+            [Console]::Error.WriteLine("Unexpected stdout: [$joined]")
+            exit 1
+        }
+        [Console]::Out.WriteLine($joined)
+        [Console]::Error.WriteLine($errors[0].Exception.Message)
+    ' >"$out_file" 2>"$err_file"
+    rc=$?
+    set -e
+
+    local ok=0
+    if [[ "$rc" -ne 0 ]]; then
+        echo "pwsh execution exited with status $rc" >&2
+        cat "$err_file" >&2
+        ok=1
+    elif [[ "$(cat "$out_file")" != "$expected_stdout" ]]; then
+        echo "pwsh execution stdout mismatch" >&2
+        cat "$out_file" >&2
+        ok=1
+    elif ! grep -Fq "not recognized" "$err_file"; then
+        echo "pwsh execution stderr missing expected leading-header CommandNotFoundException" >&2
+        cat "$err_file" >&2
+        ok=1
+    fi
+
+    # Also verify direct `pwsh -File` invocation exits 0 and emits expected output + header error.
+    if [[ "$ok" -eq 0 ]]; then
+        set +e
+        TERM=dumb NO_COLOR=1 pwsh -NoLogo -NoProfile -NonInteractive -File "$poly" >"$out_file" 2>"$err_file"
+        rc=$?
+        set -e
+        if [[ "$rc" -ne 0 ]] || [[ "$(cat "$out_file")" != "$expected_stdout" ]] || ! grep -Fq "not recognized" "$err_file"; then
+            echo "pwsh -File execution check failed (rc=$rc)" >&2
+            cat "$err_file" >&2
+            ok=1
+        fi
+    fi
+
+    rm -f -- "$out_file" "$err_file"
+    return "$ok"
 }
 
 jpws_build_jpeg_checker() {

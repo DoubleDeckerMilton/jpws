@@ -48,6 +48,107 @@ int runProfileTests() {
     }
     catch (const std::runtime_error&) {
     }
+
+    auto as_bytes = [](std::string_view s) {
+        return std::span<const Byte>(reinterpret_cast<const Byte*>(s.data()), s.size());
+    };
+    const auto expect_construct = [&](std::string_view script, LeadingScriptConstruct expected) {
+        if (inspectLeadingScriptConstruct(as_bytes(script)) != expected) {
+            std::fprintf(stderr, "Unexpected leading-construct detection for: %.*s\n",
+                         static_cast<int>(script.size()), script.data());
+            ++failures;
+        }
+    };
+    expect_construct("param([switch]$Music)", LeadingScriptConstruct::ParamBlock);
+    expect_construct("# cr-only comment\rparam($x)", LeadingScriptConstruct::ParamBlock);
+    expect_construct("param <# comment #> ($x)", LeadingScriptConstruct::ParamBlock);
+
+    expect_construct("using namespace System.IO\nWrite-Output 'hi'", LeadingScriptConstruct::UsingStatement);
+    expect_construct("USING MODULE MyMod\nWrite-Output 'hi'", LeadingScriptConstruct::UsingStatement);
+    expect_construct("  # comment\nusing assembly System.Drawing\nWrite-Output 'hi'", LeadingScriptConstruct::UsingStatement);
+    expect_construct("using <# comment #> command Get-Date\nWrite-Output 'hi'", LeadingScriptConstruct::UsingStatement);
+    expect_construct("using namespace System.IO\n[ValidatePattern('[a-z]')] param($x)", LeadingScriptConstruct::UsingStatement);
+
+    expect_construct("[CmdletBinding()]\nparam([switch]$Music)", LeadingScriptConstruct::ScriptAttribute);
+    expect_construct("[CmdletBinding(SupportsShouldProcess=$true)]\n[OutputType([string])]\nPARAM ($x)", LeadingScriptConstruct::ScriptAttribute);
+    expect_construct("[ValidatePattern('[a-z]')] param($x)", LeadingScriptConstruct::ScriptAttribute);
+    expect_construct("[CmdletBinding()]\nWrite-Host 'hi'", LeadingScriptConstruct::ScriptAttribute);
+
+    expect_construct("[Console]::Clear()", LeadingScriptConstruct::None);
+    expect_construct("[int]$x = 5", LeadingScriptConstruct::None);
+    expect_construct("[ValidateRange(1,10)]$x = 5", LeadingScriptConstruct::None);
+    expect_construct("parameter(1)", LeadingScriptConstruct::None);
+    expect_construct("# using namespace System.IO\nWrite-Host 'hello'", LeadingScriptConstruct::None);
+    expect_construct("function Foo { param($x) }\nWrite-Host 'hello'", LeadingScriptConstruct::None);
+    expect_construct("Write-Host 'hello'", LeadingScriptConstruct::None);
+
+    const auto reject_leading = [](std::span<const Byte> script) {
+        rejectUnsupportedLeadingScriptConstruct(inspectLeadingScriptConstruct(script));
+    };
+    const auto expect_leading_rejected = [&](std::string_view script, std::string_view substr) {
+        bool matched = false;
+        try {
+            reject_leading(as_bytes(script));
+        }
+        catch (const std::runtime_error& e) {
+            matched = std::string_view(e.what()).find(substr) != std::string_view::npos;
+        }
+        if (!matched) {
+            std::fprintf(stderr, "Expected leading-construct rejection containing '%.*s' for: %.*s\n",
+                         static_cast<int>(substr.size()), substr.data(),
+                         static_cast<int>(script.size()), script.data());
+            ++failures;
+        }
+    };
+    expect_leading_rejected("using namespace System.IO\nWrite-Output 'hi'", "UsingMustBeAtStartOfScript");
+    expect_leading_rejected("using module Foo\nWrite-Output 'hi'", "UsingMustBeAtStartOfScript");
+    expect_leading_rejected("using assembly System.Drawing\nWrite-Output 'hi'", "UsingMustBeAtStartOfScript");
+    expect_leading_rejected("[CmdletBinding()]\nparam($x)\nWrite-Output $x", "script-level attribute");
+    expect_leading_rejected("[OutputType([string])]\nparam($x)\nWrite-Output $x", "script-level attribute");
+    try {
+        reject_leading(as_bytes("param([switch]$Music)\nWrite-Host 'ok'"));
+        reject_leading(as_bytes("[Console]::Clear()\nWrite-Host 'ok'"));
+        reject_leading(as_bytes("[ValidateRange(1,10)]$x = 5"));
+    }
+    catch (const std::runtime_error& e) {
+        std::fprintf(stderr, "Allowed script unexpectedly rejected: %s\n", e.what());
+        ++failures;
+    }
+
+    // Headerless UTF-16/UTF-32 or binary scripts containing NUL bytes must be rejected.
+    const auto expect_encoding_error = [&](const vBytes& bytes, std::string_view substr) {
+        bool matched = false;
+        try {
+            rejectUnsupportedTextEncoding(bytes);
+        }
+        catch (const std::runtime_error& e) {
+            matched = std::string_view(e.what()).find(substr) != std::string_view::npos;
+        }
+        if (!matched) {
+            std::fprintf(stderr, "Expected encoding rejection containing '%.*s'\n",
+                         static_cast<int>(substr.size()), substr.data());
+            ++failures;
+        }
+    };
+    expect_encoding_error(vBytes{'W', 0, 'r', 0, 'i', 0, 't', 0, 'e', 0}, "NUL bytes");
+    expect_encoding_error(vBytes{0, 'W', 0, 'r', 0, 'i', 0, 't', 0, 'e'}, "NUL bytes");
+    expect_encoding_error(vBytes{'W', 'r', 'i', 't', 'e', 0, 'H', 'o', 's', 't'}, "NUL bytes");
+    // Malformed UTF-8 (raw 0xFF, overlong, surrogate, truncated multi-byte) must be rejected.
+    expect_encoding_error(vBytes{'W', 'r', 'i', 't', 'e', ' ', 0xFF, '\n'}, "not valid UTF-8");
+    expect_encoding_error(vBytes{'W', 'r', 'i', 't', 'e', ' ', 0xC0, 0xAF, '\n'}, "not valid UTF-8");
+    expect_encoding_error(vBytes{'W', 'r', 'i', 't', 'e', ' ', 0xED, 0xA0, 0x80, '\n'}, "not valid UTF-8");
+    expect_encoding_error(vBytes{'W', 'r', 'i', 't', 'e', ' ', 0xE2, 0x82}, "not valid UTF-8");
+    try {
+        rejectUnsupportedTextEncoding(vBytes{0xEF, 0xBB, 0xBF, 'W', 'r', 'i', 't', 'e', '-', 'H', 'o', 's', 't'});
+        rejectUnsupportedTextEncoding(vBytes{'W', 'r', 'i', 't', 'e', '-', 'H', 'o', 's', 't'});
+        // Valid UTF-8 with tabs, CR/LF, and multi-byte Unicode is permitted.
+        rejectUnsupportedTextEncoding(as_bytes("Write-Host\t'caf\xC3\xA9 \xE5\x86\x99\xE7\x9C\x9F'\r\n"));
+    }
+    catch (const std::runtime_error& e) {
+        std::fprintf(stderr, "Valid UTF-8 script unexpectedly rejected: %s\n", e.what());
+        ++failures;
+    }
+
     return failures;
 }
 

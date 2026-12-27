@@ -63,6 +63,44 @@ namespace {
         std::free(encoded);
         return result;
     }
+
+    // Minimal valid SOI + SOF0 + SOS + EOI header to test dimension/component
+    // bounds in inspectJpegWarnings before jpeg_read_coefficients allocates.
+    vBytes makeMinimalSofHeaderJpeg(uint16_t width, uint16_t height, uint8_t components) {
+        vBytes jpg{0xFF, 0xD8};
+        const uint16_t sof_len = static_cast<uint16_t>(8 + 3 * components);
+        jpg.push_back(0xFF);
+        jpg.push_back(0xC0);
+        jpg.push_back(static_cast<Byte>(sof_len >> 8));
+        jpg.push_back(static_cast<Byte>(sof_len & 0xFF));
+        jpg.push_back(8); // 8-bit sample precision
+        jpg.push_back(static_cast<Byte>(height >> 8));
+        jpg.push_back(static_cast<Byte>(height & 0xFF));
+        jpg.push_back(static_cast<Byte>(width >> 8));
+        jpg.push_back(static_cast<Byte>(width & 0xFF));
+        jpg.push_back(components);
+        for (uint8_t c = 1; c <= components; ++c) {
+            jpg.push_back(c);
+            jpg.push_back(0x11); // 1x1 sampling
+            jpg.push_back(0);
+        }
+        const uint16_t sos_len = static_cast<uint16_t>(6 + 2 * components);
+        jpg.push_back(0xFF);
+        jpg.push_back(0xDA);
+        jpg.push_back(static_cast<Byte>(sos_len >> 8));
+        jpg.push_back(static_cast<Byte>(sos_len & 0xFF));
+        jpg.push_back(components);
+        for (uint8_t c = 1; c <= components; ++c) {
+            jpg.push_back(c);
+            jpg.push_back(0);
+        }
+        jpg.push_back(0);
+        jpg.push_back(63);
+        jpg.push_back(0);
+        jpg.push_back(0xFF);
+        jpg.push_back(0xD9);
+        return jpg;
+    }
 }
 
 int runJpegWarningTests() {
@@ -80,16 +118,37 @@ int runJpegWarningTests() {
     std::copy(DEFAULT_TAIL.begin(), DEFAULT_TAIL.end(), patched.end() - 12);
     const JpegWarningSummary patched_summary = inspectJpegWarnings(patched);
     EXPECT_WARNING(!patched_summary.fatal_error);
-    EXPECT_WARNING(patched_summary.extraneous_data == 0);
-    EXPECT_WARNING(patched_summary.premature_eof == 0);
-    EXPECT_WARNING(patched_summary.other_warning);
+    EXPECT_WARNING(patched_summary.has_warning);
     EXPECT_WARNING(patched_summary.hasUnsafeTailWarning());
 
-    // Missing the actual EOI marker remains a separately counted warning.
+    // Missing the actual EOI marker also sets the warning flag.
     vBytes truncated = original;
     truncated.resize(truncated.size() - 2);
     const JpegWarningSummary truncated_summary = inspectJpegWarnings(truncated);
-    EXPECT_WARNING(truncated_summary.premature_eof > 0);
+    EXPECT_WARNING(truncated_summary.has_warning);
     EXPECT_WARNING(truncated_summary.hasUnsafeTailWarning());
+
+    // Oversized headers must be rejected immediately as fatal before
+    // jpeg_read_coefficients or jpeg_start_decompress allocates memory.
+    EXPECT_WARNING(inspectJpegWarnings(makeMinimalSofHeaderJpeg(65535, 65535, 3)).fatal_error);
+    EXPECT_WARNING(inspectJpegWarnings(makeMinimalSofHeaderJpeg(8193, 400, 3)).fatal_error);
+    EXPECT_WARNING(inspectJpegWarnings(makeMinimalSofHeaderJpeg(5001, 5000, 3)).fatal_error);
+    EXPECT_WARNING(inspectJpegWarnings(makeMinimalSofHeaderJpeg(400, 400, 5)).fatal_error);
+
+    // Full scanline pixel decode (final output validation) must match on clean,
+    // warning-bearing, truncated, empty, and oversized inputs.
+    EXPECT_WARNING(!inspectJpegFullDecode(original).hasUnsafeTailWarning());
+    const JpegWarningSummary full_patched = inspectJpegFullDecode(patched);
+    EXPECT_WARNING(!full_patched.fatal_error);
+    EXPECT_WARNING(full_patched.has_warning);
+    EXPECT_WARNING(full_patched.hasUnsafeTailWarning());
+    const JpegWarningSummary full_truncated = inspectJpegFullDecode(truncated);
+    EXPECT_WARNING(full_truncated.has_warning);
+    EXPECT_WARNING(full_truncated.hasUnsafeTailWarning());
+    EXPECT_WARNING(inspectJpegFullDecode({}).fatal_error);
+    EXPECT_WARNING(inspectJpegFullDecode(makeMinimalSofHeaderJpeg(65535, 65535, 3)).fatal_error);
+    EXPECT_WARNING(inspectJpegFullDecode(makeMinimalSofHeaderJpeg(8193, 400, 3)).fatal_error);
+    EXPECT_WARNING(inspectJpegFullDecode(makeMinimalSofHeaderJpeg(5001, 5000, 3)).fatal_error);
+    EXPECT_WARNING(inspectJpegFullDecode(makeMinimalSofHeaderJpeg(400, 400, 5)).fatal_error);
     return failures;
 }

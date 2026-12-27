@@ -6,21 +6,16 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
-#include <fcntl.h>
-#include <format>
-#include <iostream>
 #include <limits>
-#include <optional>
-#include <print>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
+#include <utility>
 
 namespace {
     constexpr std::size_t JFIF_SIG_LENGTH = 20;
@@ -31,14 +26,14 @@ namespace {
 
     [[nodiscard]] std::size_t checkedAdd(std::size_t lhs, std::size_t rhs, std::string_view context) {
         if (lhs > std::numeric_limits<std::size_t>::max() - rhs) {
-            throw std::runtime_error(std::format("{} size overflow.", context));
+            throw std::runtime_error(std::string(context) + " size overflow.");
         }
         return lhs + rhs;
     }
 
     [[nodiscard]] std::size_t checkedSub(std::size_t lhs, std::size_t rhs, std::string_view context) {
         if (lhs < rhs) {
-            throw std::runtime_error(std::format("{} size underflow.", context));
+            throw std::runtime_error(std::string(context) + " size underflow.");
         }
         return lhs - rhs;
     }
@@ -81,59 +76,6 @@ namespace {
         0xFF, 0xFF, 0x23, 0x3E, 0x63, 0x6C, 0x73, 0x3B, 0x0D, 0x0A, 0x3C, 0x23, 0x0D, 0x0A
     });
 
-    [[nodiscard]] std::string randomOutputSuffix(std::random_device& rd) {
-        constexpr std::uint64_t OUTPUT_SUFFIX_MASK = (std::uint64_t{1} << 52) - 1;
-        std::uniform_int_distribution<std::uint64_t> dist(0, OUTPUT_SUFFIX_MASK);
-        return std::format("{:013x}", dist(rd));
-    }
-
-    void unlinkOutputFileBestEffort(const std::string& output_filename) noexcept {
-        constexpr int MAX_UNLINK_RETRIES = 16;
-        for (int attempt = 0; attempt < MAX_UNLINK_RETRIES; ++attempt) {
-            if (::unlink(output_filename.c_str()) == 0 || errno != EINTR) {
-                return;
-            }
-        }
-    }
-
-    [[noreturn]] void unlinkAndThrow(const std::string& output_filename, std::string_view message) {
-        unlinkOutputFileBestEffort(output_filename);
-        throw std::runtime_error(std::string(message));
-    }
-
-    [[noreturn]] void unlinkAndThrow(const std::string& output_filename, std::string_view prefix, int error_code) {
-        unlinkOutputFileBestEffort(output_filename);
-        throw std::runtime_error(std::format("{}: {}", prefix, std::system_category().message(error_code)));
-    }
-
-    void writeOutputBytes(const std::string& output_filename, int fd, std::span<const Byte> bytes) {
-        while (!bytes.empty()) {
-            const auto chunk_size = std::min<std::size_t>(bytes.size(), static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()));
-            const auto bytes_written = ::write(fd, bytes.data(), chunk_size);
-
-            if (bytes_written > 0) {
-                bytes = bytes.subspan(static_cast<std::size_t>(bytes_written));
-                continue;
-            }
-            if (bytes_written == 0) {
-                unlinkAndThrow(output_filename, "Write Error: Failed to write complete output file.");
-            }
-            if (errno != EINTR) {
-                unlinkAndThrow(output_filename, "Write Error: Failed to write output file", errno);
-            }
-        }
-    }
-
-    void syncOutputFile(const std::string& output_filename, int fd) {
-        while (::fsync(fd) != 0) {
-            const int error_code = errno;
-            if (error_code == EINTR) {
-                continue;
-            }
-            unlinkAndThrow(output_filename, "Write Error: Failed to sync output file", error_code);
-        }
-    }
-
     [[nodiscard]] bool startsWith(std::span<const Byte> bytes, std::span<const Byte> prefix) {
         return bytes.size() >= prefix.size() &&
             std::ranges::equal(bytes.first(prefix.size()), prefix);
@@ -157,83 +99,229 @@ namespace {
                 "Script File Error: PowerShell script is UTF-16 encoded. "
                 "Re-save the script as UTF-8 (with or without BOM).");
         }
-    }
-
-    void stripUtf8Bom(vBytes& bytes) {
-        constexpr auto BOM_SIG = std::to_array<Byte>({ 0xEF, 0xBB, 0xBF });
-
-        if (bytes.size() >= BOM_SIG.size() &&
-            std::ranges::equal(std::span<const Byte>(bytes).first(BOM_SIG.size()), BOM_SIG)) {
-            bytes.erase(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(BOM_SIG.size()));
+        if (std::ranges::contains(view, Byte{0x00})) {
+            throw std::runtime_error(
+                "Script File Error: PowerShell script contains NUL bytes (possible headerless UTF-16/UTF-32 or binary data). "
+                "Re-save the script as UTF-8 (with or without BOM).");
+        }
+        const std::string_view text(reinterpret_cast<const char*>(view.data()), view.size());
+        if (!isValidUtf8(text)) {
+            throw std::runtime_error(
+                "Script File Error: PowerShell script is not valid UTF-8. "
+                "Re-save the script as UTF-8 (with or without BOM).");
         }
     }
 
-    // The embedded script runs after a leading "cls;" in the polyglot, so a
-    // param() block is never the first statement and named parameters (e.g.
-    // -Music) cannot bind. Detect a leading param() block (after skipping
-    // whitespace and #/<# #> comments) so we can warn the operator.
-    [[nodiscard]] bool scriptStartsWithParamBlock(std::span<const Byte> script) {
+    enum class LeadingScriptConstruct : std::uint8_t {
+        None,
+        UsingStatement,
+        ScriptAttribute,
+        ParamBlock,
+    };
+
+    // The embedded script runs after the JPEG header and a leading "cls;" in
+    // the polyglot, so constructs that PowerShell requires at the very start
+    // of a script break parsing:
+    //   - `using namespace/module/assembly/command` fails with UsingMustBeAtStartOfScript
+    //   - script-level attributes (`[CmdletBinding()]`, `[OutputType(...)]`, or
+    //     any `[...]` attributes before `param()`) cause a syntax error
+    //   - a bare `param()` block cannot bind named parameters and may fail at runtime
+    [[nodiscard]] LeadingScriptConstruct inspectLeadingScriptConstruct(std::span<const Byte> script) {
         const auto is_space = [](Byte b) static {
             return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+        };
+        const auto is_ident = [](Byte b) static {
+            return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                   (b >= '0' && b <= '9') || b == '_';
         };
         const auto to_lower = [](Byte b) static -> Byte {
             return (b >= 'A' && b <= 'Z') ? static_cast<Byte>(b + 32) : b;
         };
 
         const std::size_t n = script.size();
-        std::size_t i = 0;
-        while (i < n) {
-            if (is_space(script[i])) {
-                ++i;
-            }
-            else if (script[i] == '<' && i + 1 < n && script[i + 1] == '#') {
-                i += 2;                                    // block comment: skip to "#>"
-                while (i + 1 < n && !(script[i] == '#' && script[i + 1] == '>')) {
-                    ++i;
+        const auto skip_ws_and_comments = [&](std::size_t& idx) -> bool {
+            while (idx < n) {
+                if (is_space(script[idx])) {
+                    ++idx;
                 }
-                if (i + 1 >= n) {
-                    return false;                          // unterminated block comment
+                else if (script[idx] == '<' && idx + 1 < n && script[idx + 1] == '#') {
+                    idx += 2;
+                    while (idx + 1 < n && !(script[idx] == '#' && script[idx + 1] == '>')) {
+                        ++idx;
+                    }
+                    if (idx + 1 >= n) {
+                        return false;
+                    }
+                    idx += 2;
                 }
-                i += 2;
-            }
-            else if (script[i] == '#') {
-                while (i < n && script[i] != '\n') {       // line comment: skip to EOL
-                    ++i;
+                else if (script[idx] == '#') {
+                    while (idx < n && script[idx] != '\n' && script[idx] != '\r') {
+                        ++idx;
+                    }
+                }
+                else {
+                    break;
                 }
             }
-            else {
-                break;                                     // first real (non-comment) token
-            }
-        }
+            return true;
+        };
 
-        constexpr std::string_view PARAM_KEYWORD = "param";
-        if (n - i < PARAM_KEYWORD.size()) {
-            return false;
-        }
-        for (std::size_t k = 0; k < PARAM_KEYWORD.size(); ++k) {
-            if (to_lower(script[i + k]) != static_cast<Byte>(PARAM_KEYWORD[k])) {
+        const auto matches_keyword = [&](std::size_t idx, std::string_view keyword) -> bool {
+            if (n - idx < keyword.size()) {
                 return false;
             }
+            for (std::size_t k = 0; k < keyword.size(); ++k) {
+                if (to_lower(script[idx + k]) != static_cast<Byte>(keyword[k])) {
+                    return false;
+                }
+            }
+            return idx + keyword.size() == n ||
+                   (!is_ident(script[idx + keyword.size()]) && script[idx + keyword.size()] != '-');
+        };
+
+        const auto skip_attribute_block = [&](std::size_t& idx, bool& is_script_only_attr) -> bool {
+            const std::size_t open_pos = idx;
+            std::size_t depth = 0;
+            while (idx < n) {
+                const Byte ch = script[idx++];
+                if (ch == '\'') {
+                    while (idx < n) {
+                        if (script[idx] == '\'') {
+                            ++idx;
+                            if (idx < n && script[idx] == '\'') {
+                                ++idx;
+                                continue;
+                            }
+                            break;
+                        }
+                        ++idx;
+                    }
+                }
+                else if (ch == '"') {
+                    while (idx < n) {
+                        if (script[idx] == '`') {
+                            idx += (idx + 1 < n) ? 2 : 1;
+                            continue;
+                        }
+                        if (script[idx] == '"') {
+                            ++idx;
+                            if (idx < n && script[idx] == '"') {
+                                ++idx;
+                                continue;
+                            }
+                            break;
+                        }
+                        ++idx;
+                    }
+                }
+                else if (ch == '[') {
+                    ++depth;
+                }
+                else if (ch == ']') {
+                    if (depth == 0) {
+                        return false;
+                    }
+                    --depth;
+                    if (depth == 0) {
+                        std::size_t name_pos = open_pos + 1;
+                        while (name_pos < idx - 1 && is_space(script[name_pos])) {
+                            ++name_pos;
+                        }
+                        if (matches_keyword(name_pos, "cmdletbinding") ||
+                            matches_keyword(name_pos, "outputtype")) {
+                            is_script_only_attr = true;
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        std::size_t i = 0;
+        if (!skip_ws_and_comments(i)) {
+            return LeadingScriptConstruct::None;
         }
 
-        std::size_t j = i + PARAM_KEYWORD.size();
-        while (j < n && is_space(script[j])) {
-            ++j;
+        bool saw_attribute = false;
+        bool saw_script_only_attribute = false;
+
+        while (i < n) {
+            if (matches_keyword(i, "using")) {
+                std::size_t after = i + 5;
+                if (after < n && (is_space(script[after]) || script[after] == '#' ||
+                                  (script[after] == '<' && after + 1 < n && script[after + 1] == '#'))) {
+                    if (!skip_ws_and_comments(after)) {
+                        return LeadingScriptConstruct::None;
+                    }
+                    if (matches_keyword(after, "namespace") ||
+                        matches_keyword(after, "module") ||
+                        matches_keyword(after, "assembly") ||
+                        matches_keyword(after, "command")) {
+                        return LeadingScriptConstruct::UsingStatement;
+                    }
+                }
+            }
+            if (script[i] == '[') {
+                bool is_script_only_attr = false;
+                if (!skip_attribute_block(i, is_script_only_attr)) {
+                    return LeadingScriptConstruct::None;
+                }
+                saw_attribute = true;
+                saw_script_only_attribute = saw_script_only_attribute || is_script_only_attr;
+                if (!skip_ws_and_comments(i)) {
+                    return LeadingScriptConstruct::None;
+                }
+                continue;
+            }
+            break;
         }
-        return j < n && script[j] == '(';
+
+        if (matches_keyword(i, "param")) {
+            i += 5;
+            if (skip_ws_and_comments(i) && i < n && script[i] == '(') {
+                return saw_attribute
+                    ? LeadingScriptConstruct::ScriptAttribute
+                    : LeadingScriptConstruct::ParamBlock;
+            }
+        }
+
+        if (saw_script_only_attribute) {
+            return LeadingScriptConstruct::ScriptAttribute;
+        }
+
+        return LeadingScriptConstruct::None;
     }
 
-    void warnIfScriptStartsWithParamBlock(std::span<const Byte> script) {
-        if (!scriptStartsWithParamBlock(script)) {
+    void rejectUnsupportedLeadingScriptConstruct(LeadingScriptConstruct construct) {
+        if (construct == LeadingScriptConstruct::UsingStatement) {
+            throw std::runtime_error(
+                "Script Compatibility Error: PowerShell script starts with a \"using\" statement "
+                "(using namespace/module/assembly/command), which must appear at the start of a script "
+                "and fails to parse after the polyglot header (UsingMustBeAtStartOfScript). "
+                "Use full type names, Import-Module, or Add-Type instead.");
+        }
+        if (construct == LeadingScriptConstruct::ScriptAttribute) {
+            throw std::runtime_error(
+                "Script Compatibility Error: PowerShell script starts with a script-level attribute "
+                "(such as [CmdletBinding()] or [OutputType(...)] before param()), which causes a "
+                "syntax error after the polyglot header. Remove the script attributes and param() block "
+                "and read $args instead.");
+        }
+    }
+
+    void warnIfScriptStartsWithParamBlock(LeadingScriptConstruct construct) {
+        if (construct != LeadingScriptConstruct::ParamBlock) {
             return;
         }
-        std::println(std::cerr,
+        std::fputs(
             "\nWarning: PowerShell script begins with a param() block.\n"
             "\nparam() cannot be the first statement in the polyglot: the embedded script runs after a leading \"cls;\".\n"
             "\nBest case the script runs but named parameters (e.g. -Music) are ignored.\n"
             "\nWorst case it fails to run at all.\n"
             "\nRead $args instead, e.g.: $Music = $args -contains '-Music'\n"
-            "\nGenerating the image anyway.");
+            "\nGenerating the image anyway.\n",
+            stderr);
     }
 
     struct ProfileSizes {
@@ -262,26 +350,28 @@ namespace {
     static_assert(PROFILE_COMMENT_CLOSE_OFFSET + PROFILE_COMMENT_CLOSE.size() <= ICC_PROFILE_TEMPLATE.size());
 
     void validateProfileSizes(const ProfileSizes& sizes) {
+        static_assert(MAX_PROFILE_SEGMENT_SIZE <= std::numeric_limits<uint16_t>::max());
         if (sizes.segment_size > MAX_PROFILE_SEGMENT_SIZE) {
             throw std::runtime_error("Segment Size Error: The profile segment (FFE2) exceeds the maximum size limit of 10KB.");
-        }
-
-        if (sizes.segment_size > std::numeric_limits<uint16_t>::max()) {
-            throw std::runtime_error("Segment Size Error: Segment size exceeds 16-bit field capacity.");
         }
     }
 
     [[nodiscard]] vBytes buildProfilePayload(std::span<const Byte> script_bytes) {
-        constexpr std::size_t MIN_SCRIPT_PAYLOAD_SIZE = 10;
-        if (script_bytes.size() < MIN_SCRIPT_PAYLOAD_SIZE) {
+        if (script_bytes.size() < MIN_SCRIPT_FILE_SIZE) {
             throw std::runtime_error("Script File Error: PowerShell script is below minimum size.");
+        }
+        if (script_bytes.size() > MAX_SCRIPT_FILE_SIZE) {
+            throw std::runtime_error("Script File Error: PowerShell script exceeds maximum size limit.");
         }
 
         static_assert(ICC_PROFILE_TEMPLATE.size() >= PWSH_INSERT_INDEX);
 
-        vBytes profile_vec(ICC_PROFILE_TEMPLATE.begin(), ICC_PROFILE_TEMPLATE.end());
-        profile_vec.reserve(checkedAdd(profile_vec.size(), script_bytes.size(), "ICC profile"));
-        profile_vec.insert(profile_vec.end() - PWSH_INSERT_INDEX, script_bytes.begin(), script_bytes.end());
+        constexpr std::size_t INSERT_POS = ICC_PROFILE_TEMPLATE.size() - PWSH_INSERT_INDEX;
+        vBytes profile_vec;
+        profile_vec.reserve(checkedAdd(ICC_PROFILE_TEMPLATE.size(), script_bytes.size() + 1, "ICC profile"));
+        profile_vec.insert(profile_vec.end(), ICC_PROFILE_TEMPLATE.begin(), ICC_PROFILE_TEMPLATE.begin() + static_cast<std::ptrdiff_t>(INSERT_POS));
+        profile_vec.insert(profile_vec.end(), script_bytes.begin(), script_bytes.end());
+        profile_vec.insert(profile_vec.end(), ICC_PROFILE_TEMPLATE.begin() + static_cast<std::ptrdiff_t>(INSERT_POS), ICC_PROFILE_TEMPLATE.end());
 
         constexpr std::size_t PROFILE_SEGMENT_SIZE_FIELD = SEGMENT_SIZE_FIELD_INDEX - JFIF_SIG_LENGTH;
         constexpr std::size_t PROFILE_PROFILE_SIZE_FIELD = PROFILE_SIZE_FIELD_INDEX - JFIF_SIG_LENGTH;
@@ -315,80 +405,14 @@ namespace {
         return profile_vec;
     }
 
-    [[nodiscard]] constexpr auto makeDefaultTailBytes() {
-        return std::to_array<Byte>({
-            0x9e, 0x23, 0x3e, 0x0d, 0x23, 0x00, 0x00, 0x20, 0x20, 0x00
-        });
-    }
-
-    [[nodiscard]] constexpr auto makeAltTailBytes() {
-        return std::to_array<Byte>({
-            0x00, 0x20, 0x20, 0x00, 0x00, 0x23, 0x3E, 0x0D, 0x23, 0x9e
-        });
-    }
-
-    // Walk actual markers, including entropy stuffing and restart markers. The
-    // patch must fit wholly after the last header/restart and before final EOI.
-    [[nodiscard]] bool tailPatchFits(std::span<const Byte> jpg, std::size_t count) {
-        if (jpg.size() < 4 || jpg[0] != 0xFF || jpg[1] != 0xD8) return false;
-        std::size_t pos = 2;
-        std::size_t entropy_start = 0;
-        bool in_scan = false;
-        while (pos < jpg.size()) {
-            if (in_scan && jpg[pos] != 0xFF) {
-                ++pos;
-                continue;
-            }
-            if (jpg[pos] != 0xFF) return false;
-            const std::size_t marker_start = pos;
-            while (pos < jpg.size() && jpg[pos] == 0xFF) ++pos;
-            if (pos == jpg.size()) return false;
-            const Byte marker = jpg[pos++];
-            if (in_scan && marker == 0x00) continue;
-            if (in_scan && marker >= 0xD0 && marker <= 0xD7) {
-                entropy_start = pos;
-                continue;
-            }
-            if (marker == 0xD9) {
-                if (!in_scan || pos != jpg.size() || pos - marker_start != 2 ||
-                    marker_start - entropy_start < count) return false;
-                const std::size_t patch_start = marker_start - count;
-                // Do not leave half of an FF/00 stuffed pair before the patch.
-                return patch_start == entropy_start || jpg[patch_start - 1] != 0xFF;
-            }
-            in_scan = false;
-            if (marker == 0x00 || marker == 0xD8 || marker == 0x01 ||
-                (marker >= 0xD0 && marker <= 0xD7) || jpg.size() - pos < 2) return false;
-            const std::size_t length = (static_cast<std::size_t>(jpg[pos]) << 8) | jpg[pos + 1];
-            if (!jpegSegmentFits(pos, length, jpg.size())) return false;
-            pos += length;
-            if (marker == 0xDA) {
-                in_scan = true;
-                entropy_start = pos;
-            }
-        }
-        return false;
-    }
-
     void patchImageTail(vBytes& image_file_vec, Option option) {
-        constexpr auto DEFAULT_BYTES = makeDefaultTailBytes();
-        constexpr auto ALT_BYTES = makeAltTailBytes();
         constexpr auto JPEG_EOI = std::to_array<Byte>({ 0xFF, 0xD9 });
-
         constexpr std::size_t TAIL_OFFSET = JPEG_EOI.size();
+        static_assert(JFIF_SIG_LENGTH >= TAIL_PATCH_BYTE_COUNT + TAIL_OFFSET);
 
-        const std::span<const Byte> tail_bytes = [&] {
-            switch (option) {
-                case Option::Alt:
-                    return std::span<const Byte>(ALT_BYTES);
-                case Option::None:
-                    return std::span<const Byte>(DEFAULT_BYTES);
-            }
-            throw std::runtime_error("Internal Error: Unknown tail patch option.");
-        }();
+        const auto tail_bytes = tailBytesForOption(option);
 
-        if (image_file_vec.size() < JFIF_SIG_LENGTH ||
-            image_file_vec.size() < tail_bytes.size() + TAIL_OFFSET) {
+        if (image_file_vec.size() < JFIF_SIG_LENGTH) {
             throw std::runtime_error("Image File Error: Image too small after processing to apply tail patch.");
         }
 
@@ -402,7 +426,9 @@ namespace {
             throw std::runtime_error("Tail Patch Error: Final JPEG scan is too short or unsuitable for a safe tail patch. Try another cover image.");
         }
 
-        std::ranges::reverse_copy(tail_bytes, image_file_vec.rbegin() + TAIL_OFFSET);
+        std::ranges::copy(
+            tail_bytes,
+            image_file_vec.end() - static_cast<std::ptrdiff_t>(TAIL_OFFSET + tail_bytes.size()));
     }
 
     void writeJfifCommentBlock(vBytes& image_file_vec) {
@@ -413,43 +439,6 @@ namespace {
         }
 
         std::ranges::copy(JFIF_COMMENT_BLOCK, image_file_vec.begin() + JFIF_COMMENT_BLOCK_INDEX);
-    }
-
-    [[nodiscard]] std::string writeOutputFile(std::span<const Byte> bytes) {
-        constexpr mode_t OUTPUT_MODE = S_IRUSR | S_IWUSR;
-        constexpr int OUTPUT_FLAGS = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
-        constexpr int MAX_OUTPUT_ATTEMPTS = 64;
-
-        if (bytes.empty()) {
-            throw std::runtime_error("Image File Error: Output image is empty.");
-        }
-
-        std::random_device rd;
-
-        for (int attempt = 0; attempt < MAX_OUTPUT_ATTEMPTS; ++attempt) {
-            std::string output_filename = std::format("jpws_{}.jpg", randomOutputSuffix(rd));
-            UniqueFd output_fd(::open(output_filename.c_str(), OUTPUT_FLAGS, OUTPUT_MODE));
-
-            if (output_fd.get() < 0) {
-                if (errno == EEXIST) {
-                    continue;
-                }
-                throw std::runtime_error(std::format("Write Error: Unable to create output file: {}", std::system_category().message(errno)));
-            }
-
-            writeOutputBytes(output_filename, output_fd.get(), bytes);
-            syncOutputFile(output_filename, output_fd.get());
-
-            const int raw_fd = output_fd.release();
-            if (::close(raw_fd) != 0) {
-                const int error_code = errno;
-                unlinkAndThrow(output_filename, "Write Error: Failed to close output file", error_code);
-            }
-
-            return output_filename;
-        }
-
-        throw std::runtime_error("Write Error: Unable to create a unique output filename after multiple attempts.");
     }
 
     [[nodiscard]] vBytes buildPolyglotOutputBytes(std::span<const Byte> image_file_vec, std::span<const Byte> profile_vec) {
@@ -469,24 +458,62 @@ namespace {
         return output_vec;
     }
 
-    [[nodiscard]] vBytes buildValidatedOutput(
-        std::span<const Byte> image, std::span<const Byte> profile, Option option) {
+    struct ValidatedOutput {
+        vBytes bytes;
+        bool had_warnings = false;
+    };
+
+    [[nodiscard]] ValidatedOutput buildValidatedOutput(
+        std::span<const Byte> image,
+        std::span<const Byte> profile,
+        Option option) {
         vBytes output = buildPolyglotOutputBytes(image, profile);
         patchImageTail(output, option);
         writeJfifCommentBlock(output);
-        const JpegWarningSummary warnings = inspectJpegWarnings(output);
+        const JpegWarningSummary warnings = inspectJpegFullDecode(output);
         if (warnings.fatal_error) {
             throw std::runtime_error("Tail Patch Error: Patched JPEG cannot be decoded. Try another cover image.");
         }
-        if (warnings.hasUnsafeTailWarning()) {
-            std::println("\nTail validation reported recoverable JPEG decoding warnings; keeping cover image as-is (re-encode disabled).");
+        const bool had_warnings = warnings.hasUnsafeTailWarning();
+        if (had_warnings) {
+            std::fputs(
+                "\nNote: No completely warning-free tail candidate was found; using the highest-quality candidate with recoverable JPEG decoding warnings.\n",
+                stdout);
         }
-        return output;
+        return ValidatedOutput{ .bytes = std::move(output), .had_warnings = had_warnings };
+    }
+
+    [[nodiscard]] bool statsEnabled() noexcept {
+        const char* setting = std::getenv("JPWS_STATS");
+        return setting != nullptr && std::string_view(setting) == "1";
+    }
+
+    void printPipelineStats(
+        const JpegPipelineStats& stats,
+        std::size_t output_bytes,
+        bool had_warnings,
+        std::string_view status) {
+        const std::string fallback_str = stats.first_fallback_pos
+            ? intToDec(*stats.first_fallback_pos)
+            : std::string("none");
+        std::fprintf(
+            stderr,
+            "jpws-stats: status=%.*s transforms=%zu decodes=%zu encodes=%zu resizes=%zu "
+            "inspections=%zu first_fallback=%s dims=%dx%d bytes=%zu warnings=%s\n",
+            static_cast<int>(status.size()), status.data(),
+            stats.transforms, stats.decodes, stats.encodes, stats.resizes,
+            stats.inspections, fallback_str.c_str(),
+            stats.final_width, stats.final_height, output_bytes,
+            had_warnings ? "yes" : "no");
     }
 
 }
 
 int main(int argc, char** argv) {
+    const bool report_stats = statsEnabled();
+    JpegPipelineStats stats{};
+    bool ran_pipeline = false;
+    bool had_warnings = false;
     try {
         auto args_opt = ProgramArgs::parse(argc, argv);
         if (!args_opt) {
@@ -495,38 +522,53 @@ int main(int argc, char** argv) {
 
         const auto& args = *args_opt;
 
-        vBytes image_file_vec = readFile(args.image_file_path, FileTypeCheck::cover_image);
-        vBytes pwsh_file_vec = readFile(args.pwsh_file_path, FileTypeCheck::script_file);
-
+        // Validate and package the small script first so invalid scripts fail
+        // fast without reading up to 5 MiB of cover image data.
+        const vBytes pwsh_file_vec = readFile(args.pwsh_file_path, FileTypeCheck::script_file);
         rejectUnsupportedTextEncoding(pwsh_file_vec);
-        stripUtf8Bom(pwsh_file_vec);
-        warnIfScriptStartsWithParamBlock(pwsh_file_vec);
+        const std::span<const Byte> script_bytes = stripUtf8Bom(pwsh_file_vec);
+        const LeadingScriptConstruct leading_construct = inspectLeadingScriptConstruct(script_bytes);
+        rejectUnsupportedLeadingScriptConstruct(leading_construct);
+        const vBytes profile_vec = buildProfilePayload(script_bytes);
 
-        vBytes profile_vec = buildProfilePayload(pwsh_file_vec);
+        vBytes image_file_vec = readFile(args.image_file_path, FileTypeCheck::cover_image);
+        warnIfScriptStartsWithParamBlock(leading_construct);
 
         // ensureImageCompatible always re-encodes the cover (or throws), so the
         // image is unconditionally modified on return.
-        ensureImageCompatible(image_file_vec, MAX_IMAGE_FILE_SIZE - profile_vec.size());
-        std::println("");
+        ran_pipeline = true;
+        ensureImageCompatible(image_file_vec, MAX_IMAGE_FILE_SIZE - profile_vec.size(), args.option, &stats);
+        std::fputs("\n", stdout);
 
-        vBytes output_file_vec = buildValidatedOutput(image_file_vec, profile_vec, args.option);
+        const auto validated = buildValidatedOutput(image_file_vec, profile_vec, args.option);
+        had_warnings = validated.had_warnings;
 
-        const std::size_t total_output_size = output_file_vec.size();
-        const std::string output_filename = writeOutputFile(output_file_vec);
+        const std::size_t total_output_size = validated.bytes.size();
+        const std::string output_filename = writeOutputFile(validated.bytes);
 
-        std::println("\nSaved JPG-PowerShell polyglot image: {} ({} bytes).", output_filename, total_output_size);
+        if (report_stats) {
+            printPipelineStats(stats, total_output_size, had_warnings, "ok");
+        }
 
-        std::println("\nComment-block close sequences successfully removed from image.");
-        std::println("\nPlease check to make sure size & quality of cover image is acceptable.");
-        std::println("\nComplete!\n");
+        std::fprintf(stdout, "\nSaved JPG-PowerShell polyglot image: %s (%zu bytes).\n", output_filename.c_str(), total_output_size);
+
+        std::fputs("\nComment-block close sequences successfully removed from image.\n", stdout);
+        std::fputs("\nPlease check to make sure size & quality of cover image is acceptable.\n", stdout);
+        std::fputs("\nComplete!\n\n", stdout);
         return 0;
     }
     catch (const std::runtime_error& e) {
-        std::println(std::cerr, "\n{}\n", e.what());
+        if (report_stats && ran_pipeline) {
+            printPipelineStats(stats, 0, had_warnings, "error");
+        }
+        std::fprintf(stderr, "\n%s\n\n", e.what());
         return 1;
     }
     catch (const std::exception& e) {
-        std::println(std::cerr, "\nUnexpected error: {}\n", e.what());
+        if (report_stats && ran_pipeline) {
+            printPipelineStats(stats, 0, had_warnings, "error");
+        }
+        std::fprintf(stderr, "\nUnexpected error: %s\n\n", e.what());
         return 1;
     }
 }

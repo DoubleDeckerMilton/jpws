@@ -1,17 +1,14 @@
 #include "args.h"
 #include "common.h"
 
-#include <format>
-#include <print>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
-namespace fs = std::filesystem;
-
 namespace {
     void printInfo() {
-        std::print(R"(
+        std::fprintf(stdout, R"(
 
 JPG-PowerShell Polyglot for X-Twitter (jpws v2.1)
 Created by Nicholas Cleasby (@CleasbyCode) 12/12/2024
@@ -27,10 +24,11 @@ $ sudo apt install libturbojpeg0-dev libjpeg-dev
 
 $ chmod +x compile_jpws.sh
 $ ./compile_jpws.sh
+# Optional: JPWS_NATIVE=1 ./compile_jpws.sh  (enables native AVX2/FMA SIMD)
 
 Compilation successful. Executable 'jpws' created.
 
-$ sudo cp jpws /usr/bin
+$ sudo install -m 0755 jpws /usr/local/bin/jpws
 $ jpws
 
 Usage:  jpws [-alt] <cover_image> <powershell_script>
@@ -38,8 +36,16 @@ Usage:  jpws [-alt] <cover_image> <powershell_script>
 
 Share your "PowerShell-embedded" JPG image on X-Twitter.
 
-Max script size is {} bytes.
+Max script size is %zu bytes. (Optional 3-byte UTF-8 BOM is stripped before embedding.)
 Max input and output image size is 5 MiB (5,242,880 bytes).
+
+Security notice:
+  - Generated images contain unauthenticated, plaintext executable PowerShell code.
+  - Embedding provides no encryption or confidentiality; never embed secrets,
+    API keys, tokens, or credentials.
+  - JPEG validation checks image decodability only, not script safety or trust.
+  - Treat downloaded polyglot images as untrusted executables: inspect the
+    embedded script and run only in an appropriately restricted environment.
 
 https://github.com/CleasbyCode/jpws
 
@@ -47,7 +53,7 @@ https://github.com/CleasbyCode/jpws
     }
 
     [[nodiscard]] std::string displayProgramName(std::string_view program_name) {
-        std::string prog = fs::path(program_name).filename().string();
+        std::string_view prog = pathFilename(program_name);
         if (prog.empty()) {
             prog = "jpws";
         }
@@ -59,12 +65,15 @@ https://github.com/CleasbyCode/jpws
     [[nodiscard]] std::runtime_error usageError(std::string_view program_name) {
         constexpr std::string_view PREFIX = "Usage: ";
         const std::string prog = displayProgramName(program_name);
-        return std::runtime_error(std::format("{}{} [-alt] <cover_image> <pwsh_script>\n"
-                                              "{}{} --info",
-                                              PREFIX,
-                                              prog,
-                                              std::string(PREFIX.size(), ' '),
-                                              prog));
+        std::string msg;
+        msg.reserve(PREFIX.size() * 2 + prog.size() * 2 + 48);
+        msg.append(PREFIX)
+           .append(prog)
+           .append(" [-alt] <cover_image> <pwsh_script>\n")
+           .append(PREFIX.size(), ' ')
+           .append(prog)
+           .append(" --info");
+        return std::runtime_error(msg);
     }
 
     [[nodiscard]] const char* argumentAt(int argc, char** argv, int index, const char* program_name) {
@@ -92,8 +101,8 @@ https://github.com/CleasbyCode/jpws
     }
 
     void assignInputPaths(ProgramArgs& out, int path_arg, int argc, char** argv, const char* program_name) {
-        out.image_file_path = fs::path(argumentAt(argc, argv, path_arg, program_name));
-        out.pwsh_file_path = fs::path(argumentAt(argc, argv, path_arg + 1, program_name));
+        out.image_file_path = argumentAt(argc, argv, path_arg, program_name);
+        out.pwsh_file_path = argumentAt(argc, argv, path_arg + 1, program_name);
 
         if (out.image_file_path.empty() || out.pwsh_file_path.empty()) {
             throw usageError(program_name);

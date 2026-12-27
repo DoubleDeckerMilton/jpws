@@ -1,5 +1,6 @@
 #!/bin/bash
-# Unit tests for JPEG bounds, transforms, work limits, tail safety, and warning inspection.
+# Unit tests for JPEG bounds, transforms, work limits, tail safety, warning inspection,
+# and atomic output publication.
 set -euo pipefail
 
 TESTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,4 +55,18 @@ else
     cat "$RUN_LOG" >&2
     exit "$test_rc"
 fi
+# Output publication runs as its own binary: it injects faults with GNU linker
+# --wrap, which is kept away from the sanitizer build above. Also compile with
+# -DJPWS_DISABLE_OPENAT2 so the component-by-component openat symlink fallback
+# is exercised directly in addition to the openat2 path tested above.
+OUTPUT_TEST="$WORKDIR/jpws_output_tests"
+g++ -std=c++23 -O1 -g -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion \
+    -DJPWS_DISABLE_OPENAT2 \
+    -I"$ROOT" \
+    "$TESTS/unit/test_output_file.cpp" \
+    "$ROOT/file_utils.cpp" \
+    -Wl,--wrap=open,--wrap=openat,--wrap=fstat,--wrap=write,--wrap=fsync,--wrap=close,--wrap=linkat,--wrap=renameat2,--wrap=link,--wrap=unlinkat \
+    -o "$OUTPUT_TEST"
+"$OUTPUT_TEST"
+
 echo "Unit tests passed."
