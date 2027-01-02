@@ -128,6 +128,8 @@ A `param` block inside a function (or a variable attribute such as `[ValidateRan
 
 PowerShell treats most of the JPEG data as block comments. `jpws` places the script between them in an ICC profile and encodes the end of the second comment in the final JPEG scan. Before saving, it checks that libjpeg can decode the entire file without warnings.
 
+This layout and refinement-bit embedding are designed specifically around [X-Twitter’s full-size image pipeline](#sharing-on-x-twitter), the only platform observed to preserve the polyglot through server-side image processing. [Sharing on Bluesky](#sharing-on-bluesky) does not rely on server-side preservation; instead, it links directly to the untouched original image blob stored on the account’s Personal Data Server (PDS).
+
 ### File layout
 
 1. **Opening comment in JFIF APP0.** Starting at byte offset `0x0C` (12), `jpws` writes `58 54 57 0A 3C 23`, representing `XTW\n<#`. The opening `<#` starts at offset 16. Bytes 0–15 remain outside the comment.
