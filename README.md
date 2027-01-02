@@ -134,13 +134,13 @@ PowerShell treats most of the JPEG data as block comments. `jpws` places the scr
 2. **Script in APP2/ICC.** A profile segment follows the 20-byte JFIF header. Its template contains `#>cls;`, followed by the script, then `\r\n<#\r\n` to comment out the remaining JPEG data.
 3. **Closing comment in the final scan.** The four closing bytes appear within the compressed image data, before the end-of-image (EOI) marker `FF D9`.
 
-#### How Dynamic AC Refinement-Bit Embedding works
+### How Dynamic AC Refinement-Bit Embedding works
 
 The closing sequence is `#>\r#` (hex `23 3E 0D 23`). PowerShell reads `#>` as the end of the block comment. The carriage return (`\r`) starts a new line, where `#` comments out the remaining JPEG bytes. The script itself stays in the ICC profile.
 
 `jpws` adjusts image detail so the JPEG encoder produces those four bytes. The process is *dynamic* because `jpws` measures the bit alignment for each candidate image.
 
-##### Where the bits come from
+#### Where the bits come from
 
 A progressive JPEG builds up the image in passes called *scans*. For each 8×8 block of luma (brightness, `Y`), the discrete cosine transform (DCT) produces one value for the average and 63 **AC coefficients** describing variations within the block.
 
@@ -153,7 +153,7 @@ In [libjpeg-turbo’s progressive scan order](https://github.com/libjpeg-turbo/l
 
 With no new nonzero coefficients, [libjpeg-turbo can group refinement bits](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/src/jcphuff.c) after an end-of-block run (`EOBRUN`) code. A run can span at most 32,767 blocks. The encoder may split it sooner to avoid filling its buffer.
 
-##### Which blocks qualify
+#### Which blocks qualify
 
 Larger quantisation steps amplify the effect of an edit. `jpws` rejects a candidate if either of the two lowest-frequency luma AC steps (horizontal and vertical) exceeds **16**.
 
@@ -166,7 +166,7 @@ After these edits, each pass collects one refinement bit per AC coefficient of m
 
 Each pass can select up to **256 blocks** or **5% of all luma blocks**, whichever is fewer, and set at most **512** magnitude-1 AC coefficients to zero.
 
-##### How the bytes line up
+#### How the bytes line up
 
 `jpws` aims for **48 bits** and requires at least **39**. The closing sequence needs 32 bits, and reaching a byte boundary can take up to 7 more.
 
@@ -174,7 +174,7 @@ Each pass can select up to **256 blocks** or **5% of all luma blocks**, whicheve
 
 For each attempt, `jpws` sets the selected bits before and after the sequence to zero, with one exception. If the first selected bit falls partway through a byte, `jpws` checks that byte together with the preceding one. If the pair would form an unintended `#>` (hex `23 3E`), it sets the last bit of the second byte to 1.
 
-##### How jpws limits distortion
+#### How jpws limits distortion
 
 For each edited block, `jpws` uses a fixed-point inverse DCT to estimate the peak absolute change in luma on a 0–255 scale. This measures the effect of embedding alone.
 
@@ -187,13 +187,13 @@ After reversing quantisation, `jpws` compares the **change energy** (sum of squa
 
 If any block exceeds its limit, `jpws` rejects that placement.
 
-##### What the checks establish
+#### What the checks establish
 
 Before adding the profile, `jpws` checks that the re-encoded cover contains exactly one `#>`. It must occur at the expected position in the final scan as part of `#>\r#`. Other bytes may follow, but no carriage return or line feed may occur **after** the sequence and before the end-of-image marker (`FF D9`).
 
 After assembly, `jpws` [decodes the entire JPEG](#final-validation). Any libjpeg warning or error prevents saving.
 
-##### What survives re-encoding
+#### What survives re-encoding
 
 Preserving coefficients alone does not guarantee identical bytes. The [coefficient round-trip test](src/tests/unit/test_profile.cpp) rewrites a completed file with libjpeg-turbo using `jpeg_simple_progression` and `optimize_coding = TRUE`.
 
