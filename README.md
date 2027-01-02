@@ -138,7 +138,7 @@ PowerShell treats most of the JPEG data as block comments. `jpws` places the scr
 
 The closing sequence is `#>\r#` (hex `23 3E 0D 23`). PowerShell reads `#>` as the end of the block comment. The carriage return (`\r`) starts a new line, where `#` comments out the remaining JPEG bytes. The script itself stays in the ICC profile.
 
-`jpws` adjusts image detail so the JPEG encoder produces those four bytes. The process is *dynamic* because `jpws` measures the bit alignment for each candidate image.
+A **candidate** is one trial encoding of the cover at a given quality and size. For each candidate, `jpws` adjusts image detail so the JPEG encoder produces those four bytes in five steps: find enough refinement bits near the end of the image, clear (or raise) the coefficients that would interrupt them, measure the bit alignment, write the four bytes, and check the result. The process is *dynamic* because `jpws` measures the bit alignment for each candidate.
 
 #### Where the bits come from
 
@@ -146,41 +146,39 @@ A progressive JPEG builds up the image in passes called *scans*. For each 8×8 b
 
 JPEG divides each coefficient by a step size and rounds the result. This is called *quantisation*.
 
-In [libjpeg-turbo’s progressive scan order](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/src/jcparam.c), the last scan refines the luma AC coefficients (`Ss=1`, `Se=63`, `Ah=1`, `Al=0`). For each nonzero AC coefficient, the encoding depends on its magnitude (absolute value) after quantisation.
+In [libjpeg-turbo’s progressive scan order](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/src/jcparam.c), the last scan refines luma AC coefficients 1 to 63, adding their lowest bit (`Ss=1`, `Se=63`, `Ah=1`, `Al=0`). For each nonzero AC coefficient, the encoding depends on its magnitude (absolute value) after quantisation.
 
-- **Magnitude 2 or more.** Earlier scans already showed that the coefficient was nonzero. The **refinement bit** is the least significant bit of its magnitude. For example, it distinguishes 4 from 5.
+- **Magnitude 2 or more.** Earlier scans already showed that the coefficient was nonzero. The **refinement bit** (called a *correction bit* in libjpeg-turbo’s source) is the least significant bit of its magnitude. For example, it distinguishes 4 from 5.
 - **Magnitude 1.** The coefficient first appears as nonzero in this scan, so it needs a separate code.
 
-With no new nonzero coefficients, [libjpeg-turbo can group refinement bits](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/src/jcphuff.c) after an end-of-block run (`EOBRUN`) code. A run can span at most 32,767 blocks. The encoder may split it sooner to avoid filling its buffer.
+With no new nonzero coefficients, [libjpeg-turbo can group refinement (correction) bits](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/main/src/jcphuff.c) after an end-of-block run (`EOBRUN`) code. A run can span at most 32,767 blocks, and the encoder may split it sooner to avoid filling its buffer. A magnitude-1 coefficient would interrupt this group with its own code, so `jpws` clears or raises the ones in the blocks it uses.
 
 #### Which blocks qualify
 
 Larger quantisation steps amplify the effect of an edit. `jpws` rejects a candidate if either of the two lowest-frequency luma AC steps (horizontal and vertical) exceeds **16**.
 
-Starting at the bottom right, `jpws` works backwards through the luma blocks. It skips blocks whose AC coefficients are all zero. A flat border can span many such blocks, but a completely flat image supplies no bits.
+Starting at the bottom right, `jpws` works backwards through the luma blocks. The last blocks in the image supply the last bits in the file. It skips blocks whose AC coefficients are all zero and chooses only blocks with at least one nonzero AC coefficient (**selected blocks**). A flat border can span many all-zero blocks, but a completely flat image supplies no bits.
+
+The closing sequence needs 32 bits, and reaching a byte boundary can take up to 7 more, so 39 is the minimum. Each pass aims for **48** bits, which leaves room to try one byte later. It accepts **39 to 47** only if it runs out of blocks before reaching a limit. Each pass can select up to **256 blocks** or **5% of all luma blocks**, whichever is fewer, and set at most **512** magnitude-1 AC coefficients to zero.
 
 - **First pass.** In each selected block, `jpws` sets all AC coefficients of magnitude 1 to zero.
-- **Fallback.** If the first pass cannot collect enough bits within the limits below, `jpws` undoes the edits and retries only if both low-frequency steps are at most **6**. In each selected block, it can raise up to **8** AC coefficients from magnitude 1 to 2, keeping their signs. Each must have a quantisation step of 6 or less. It sets the other magnitude-1 AC coefficients to zero.
+- **Fallback.** If the first pass cannot collect enough bits within those limits, `jpws` undoes the edits and retries only if both low-frequency steps are at most **6**. In each selected block, walking from the lowest frequencies first (JPEG zigzag order), it can raise up to **8** AC coefficients from magnitude 1 to 2, keeping their signs, provided each has a quantisation step of 6 or less. It sets the other magnitude-1 AC coefficients to zero.
 
 After these edits, each pass collects one refinement bit per AC coefficient of magnitude 2 or more in the selected blocks. The fallback includes both existing and newly promoted coefficients. A promoted coefficient ends up with magnitude 2 if its bit is 0, or 3 if its bit is 1.
 
-Each pass can select up to **256 blocks** or **5% of all luma blocks**, whichever is fewer, and set at most **512** magnitude-1 AC coefficients to zero.
-
 #### How the bytes line up
 
-`jpws` aims for **48 bits** and requires at least **39**. The closing sequence needs 32 bits, and reaching a byte boundary can take up to 7 more.
+`jpws` compares two trial encodings to locate the first selected bit, changing it from 0 to 1 between trials. A **placement** chooses which byte boundary holds the closing sequence and sets the collected bits accordingly. `jpws` tries the first available byte boundary first; if that placement fails and there is room, it tries one byte later.
 
-`jpws` compares two trial encodings to locate the first selected bit, changing it from 0 to 1 between trials. It tries to encode the closing sequence at the first available byte boundary. If that placement fails and there is room, it tries one byte later.
-
-For each attempt, `jpws` sets the selected bits before and after the sequence to zero, with one exception. If the first selected bit falls partway through a byte, `jpws` checks that byte together with the preceding one. If the pair would form an unintended `#>` (hex `23 3E`), it sets the last bit of the second byte to 1.
+For each placement, `jpws` sets the selected bits before and after the sequence to zero, with one exception. If the first selected bit falls partway through a byte, `jpws` checks that byte together with the preceding one. If the pair would form an unintended `#>` (hex `23 3E`), it sets the last bit of the second byte to 1.
 
 #### How jpws limits distortion
 
 For each edited block, `jpws` uses a fixed-point inverse DCT to estimate the peak absolute change in luma on a 0–255 scale. This measures the effect of embedding alone.
 
-After reversing quantisation, `jpws` compares the **change energy** (sum of squared changes to the AC coefficients) with the **original energy** (sum of squared original AC coefficients).
+After reversing quantisation, `jpws` compares the **change energy** (sum of squared changes to the AC coefficients) with the **energy before embedding** (sum of squared AC coefficients in the candidate just before embedding).
 
-| Change energy as a share of original energy | Peak limit on first pass | Peak limit on fallback |
+| Change energy as a share of energy before embedding | Peak limit on first pass | Peak limit on fallback |
 | --- | --- | --- |
 | 25% or less | No limit from this check | 20 |
 | More than 25% | 20 | 8 |
@@ -199,6 +197,7 @@ Preserving coefficients alone does not guarantee identical bytes. The [coefficie
 
 - **Without copying metadata**, the 20-byte JFIF header and all bytes from the first quantisation table marker (`DQT`) through the end marker match. The closing sequence survives, but the script profile is lost.
 - **With both `APP0` and `APP2` copied**, the entire test file matches byte for byte.
+- **What does not survive.** A lossless rewrite with a different scan order (such as baseline sequential or another progressive script) loses the closing sequence. Decoding to pixels and recompressing—even at quality 97—also loses it.
 
 ![Hex view of the JFIF header showing the opening PowerShell block comment at byte offset 16.](https://github.com/CleasbyCode/jpws/blob/main/demo_image/first_block.png)
 
