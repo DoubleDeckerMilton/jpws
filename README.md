@@ -241,7 +241,7 @@ Any fatal final decode error **or** recoverable libjpeg decoding warning prevent
 
 ## Sharing on X-Twitter
 
-In observed uploads, X-Twitter preserved the opening JFIF comment and the APP2/ICC profile in full-size images but stripped extra metadata after the final scan. The results were consistent with a lossless progressive coefficient round trip.
+In observed uploads, X-Twitter preserved the opening JFIF comment and the APP2/ICC profile in full-size images, but stripped extra metadata after the final scan. On X-Twitter, the APP2/ICC profile is limited to a maximum segment size of 10 KiB (10,240 bytes); anything larger is stripped, which is why `jpws` enforces that cap. The results were consistent with a lossless progressive coefficient round trip.
 
 Earlier versions of `jpws` overwrote bytes near the end of the final scan. Re-encoding could change those bytes. Dynamic AC Refinement-Bit Embedding replaced that approach, and the `-alt` workaround was removed. Under the [tested libjpeg-turbo configuration](#what-survives-re-encoding), the `#>\r#` sequence survived the round trip byte for byte. Platform processing can change, so always verify downloaded copies.
 
